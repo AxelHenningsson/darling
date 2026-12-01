@@ -4,7 +4,14 @@ in beamline data storage formatting.
 The ID03 object is used internally by darling to interface the ESRF ID03 beamline data storage.
 It contains specific information on how to fetch motor names, scan shapes and other meta-data from
 a h5 file.
+
+The APS20ID object is the corresponding interface to data collected at the APS 20-ID beamline,
+where each scan is written to its own h5 file (EPICS areaDetector, DXchange style layout) and no
+scan command is stored.
 """
+
+import os
+import re
 
 import h5py
 import numpy as np
@@ -349,3 +356,375 @@ class ID03(object):
                 ):
                     return leaf
         raise ValueError("No dataset found in h5 file")
+
+
+class APS20ID(object):
+    """Meta-data configuration for the APS 20-ID beamline (EPICS areaDetector h5 files).
+
+    At 20-ID every scan is written to its own h5 file in a common folder. The files are named
+    ``<sample>_<number>[.<detector>].h5``, e.g ``test_gh2_10000_000522.h5`` or
+    ``test_lambda750k_10000_000458.lmd.h5``. Dark frames are collected in separate files that
+    carry ``dark_before`` or ``dark_after`` in their names. Inside each file the layout is
+
+    .. code-block:: bash
+
+        exchange/data          image stack, shape=(number_of_frames, rows, columns)
+        exchange/theta         nominal position of the fly-scanned motor, one value per frame
+        instrument/...         motor readbacks, one value per frame or a single snapshot value
+
+    No scan command is stored in these files. The scan is instead described by ``exchange/theta``
+    together with the motor readbacks that vary from frame to frame.
+
+    Args:
+        abs_path_to_data (:obj:`str`): Absolute path to the folder holding the scan files, or to
+            one of the scan files in that folder.
+
+    Attributes:
+        directory (:obj:`str`): Absolute path to the folder holding the scan files.
+        motor_map (:obj:`dict`): Mapping from short motor names to their h5 paths.
+        sensor_names (:obj:`dict`): Mapping from short sensor names to their h5 paths.
+        positions (:obj:`list` of :obj:`numpy.ndarray`): The per-frame positions of the scanned
+            motors of the most recently parsed scan.
+        grid (:obj:`list` of :obj:`numpy.ndarray`): The unique positions visited by each of the
+            scanned motors of the most recently parsed scan.
+    """
+
+    DATA_NAME = "exchange/data"
+    DARK_NAME = "exchange/data_dark"
+    THETA_NAME = "exchange/theta"
+
+    _file_pattern = re.compile(r"^(?P<stem>.+?)_(?P<number>\d+)(?P<ext>(\.\w+)?\.h5)$")
+
+    def __init__(self, abs_path_to_data):
+        if os.path.isdir(abs_path_to_data):
+            self.directory = abs_path_to_data
+        else:
+            self.directory = os.path.dirname(abs_path_to_data)
+
+        # These are the expected h5 mappings between short motor names and the
+        # corresponding motor values storage location in the h5 file.
+        self.motor_map = {
+            # E-hutch sample stage
+            "samX": "instrument/SMS/E/HR/samX",
+            "samY": "instrument/SMS/E/HR/samY",
+            "samZ": "instrument/SMS/E/HR/samZ",
+            "samRx": "instrument/SMS/E/HR/samRx",
+            "samRy": "instrument/SMS/E/HR/samRy",
+            "samRz": "instrument/SMS/E/HR/samRz",
+            # E-hutch sample hexapod (Zonda 1)
+            "RotTX": "instrument/SMS/E/HR/RotTX",
+            "RotTY": "instrument/SMS/E/HR/RotTY",
+            "RotTZ": "instrument/SMS/E/HR/RotTZ",
+            "RotRX": "instrument/SMS/E/HR/RotRX",
+            "RotRY": "instrument/SMS/E/HR/RotRY",
+            "RotRZ": "instrument/SMS/E/HR/RotRZ",
+            # detector stage and detector hexapod (Zonda 2)
+            "DetX": "instrument/DMS/DetX",
+            "DetY": "instrument/DMS/DetY",
+            "DetZ": "instrument/DMS/DetZ",
+            "zonda_x": "instrument/DMS/Zonda/x",
+            "zonda_y": "instrument/DMS/Zonda/y",
+            "zonda_z": "instrument/DMS/Zonda/z",
+            "zonda_rx": "instrument/DMS/Zonda/rx",
+            "zonda_ry": "instrument/DMS/Zonda/ry",
+            "zonda_rz": "instrument/DMS/Zonda/rz",
+            # beam and detector settings
+            "energy": "instrument/HRM/Energy",
+            "exposure_time": "instrument/Detector/DetAcqTime",
+        }
+
+        # these are per-frame monitors that run independently of the motors.
+        self.sensor_names = {
+            "current": "instrument/StorageRing/SRCurrent",
+            "timestamp": "NDArray/NDArrayTimeStamp",
+        }
+
+        # a readback that moves less than this over a scan is considered static.
+        self.motor_tolerance = 1e-3
+
+        self.positions = None
+        self.grid = None
+
+    def motor_path(self, motor):
+        """Translate a short motor name (e.g samRx) to its h5 path. Full h5 paths are returned as is.
+
+        Args:
+            motor (:obj:`str`): Short motor name or full h5 path.
+
+        Returns:
+            :obj:`str`: The h5 path of the motor.
+        """
+        return self.motor_map.get(motor, motor)
+
+    def _files(self):
+        """All numbered h5 files in the data folder as (number, is_dark, filename) tuples."""
+        files = []
+        for filename in sorted(os.listdir(self.directory)):
+            match = self._file_pattern.match(filename)
+            if match is not None:
+                is_dark = "_dark_" in match.group("stem") or match.group(
+                    "stem"
+                ).endswith("_dark")
+                files.append((int(match.group("number")), is_dark, filename))
+        return files
+
+    def scan_ids(self):
+        """The scan ids (file numbers) of all non-dark scan files in the data folder.
+
+        Returns:
+            :obj:`list` of :obj:`str`: The scan ids in increasing order.
+        """
+        return [str(number) for number, is_dark, _ in self._files() if not is_dark]
+
+    def get_file(self, scan_id):
+        """Find the absolute path of the h5 file that holds a scan.
+
+        Args:
+            scan_id (:obj:`str`): The scan number, e.g "522" or "000522", or the name of (or
+                absolute path to) the scan file.
+
+        Returns:
+            :obj:`str`: Absolute path to the h5 file.
+        """
+        scan_id = str(scan_id)
+        if os.path.isfile(scan_id):
+            return scan_id
+        if os.path.isfile(os.path.join(self.directory, scan_id)):
+            return os.path.join(self.directory, scan_id)
+        if not scan_id.isdigit():
+            raise ValueError(
+                f"scan_id must be a scan number or a file name, but got {scan_id}"
+            )
+        matches = [
+            filename
+            for number, is_dark, filename in self._files()
+            if number == int(scan_id)
+        ]
+        if len(matches) == 0:
+            raise FileNotFoundError(
+                f"No h5 file with scan number {scan_id} found in {self.directory}"
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Several h5 files with scan number {scan_id} found in {self.directory}: {matches}"
+            )
+        return os.path.join(self.directory, matches[0])
+
+    def get_dark_files(self, scan_id):
+        """Find the dark files that were collected directly before and after a scan.
+
+        The dark collected before scan number N is numbered N-1 and carries ``dark_before``
+        in its file name. The dark collected after is numbered N+1 and carries ``dark_after``.
+
+        Args:
+            scan_id (:obj:`str`): The scan number or file name of the scan.
+
+        Returns:
+            :obj:`dict`: Absolute paths under the keys "before" and "after". Missing dark
+                files are left out.
+        """
+        match = self._file_pattern.match(os.path.basename(self.get_file(scan_id)))
+        number = int(match.group("number"))
+        dark_files = {}
+        for n, is_dark, filename in self._files():
+            if is_dark and n == number - 1 and "dark_before" in filename:
+                dark_files["before"] = os.path.join(self.directory, filename)
+            if is_dark and n == number + 1 and "dark_after" in filename:
+                dark_files["after"] = os.path.join(self.directory, filename)
+        return dark_files
+
+    def __call__(self, scan_id, motor_names=None):
+        """Return a dictionary of scan parameters, including scan shape, motor names etc.
+
+        Args:
+            scan_id (:obj:`str`): The scan number or file name of the scan.
+            motor_names (:obj:`list` of :obj:`str`): Short names or h5 paths of the scanned
+                motors. Defaults to None, in which case the scanned motors are taken to be
+                the motors with a readback that varies from frame to frame.
+
+        Returns:
+            :obj:`dict`: scan_params, dictionary of scan parameters;
+                scan_params["scan_command"], scan_params["scan_shape"],
+                scan_params["motor_names"], scan_params["integrated_motors"],
+                scan_params["data_name"], scan_params["scan_id"],
+                scan_params["invariant_motors"], scan_params["fly_motor"],
+                scan_params["h5file"]
+            :obj:`dict`: sensors, dictionary of per-frame monitor values.
+        """
+        h5file = self.get_file(scan_id)
+        scan_params = {}
+        with h5py.File(h5file, "r") as h5f:
+            number_of_frames = h5f[self.DATA_NAME].shape[0]
+            theta = self._get_theta(h5f, number_of_frames)
+            readbacks = self._get_readbacks(h5f, number_of_frames)
+            moving = self._get_moving_motors(readbacks, motor_names)
+            fly_motor = self._get_fly_motor(readbacks, moving, theta)
+            scan_params["invariant_motors"] = self._get_invariant_motors(h5f, moving)
+            sensors = self._get_sensor_data(h5f)
+
+        positions = [
+            theta if (name == fly_motor and theta is not None) else readbacks[name]
+            for name in moving
+        ]
+
+        scan_params["motor_names"] = [self.motor_map[name] for name in moving]
+        scan_params["integrated_motors"] = [name == fly_motor for name in moving]
+        scan_params["fly_motor"] = fly_motor
+        scan_params["data_name"] = self.DATA_NAME
+        scan_params["scan_id"] = scan_id
+        scan_params["h5file"] = h5file
+
+        grid = self._get_grid(positions, scan_params["integrated_motors"])
+        if len(grid) == 0:
+            # a motorless series of images, e.g darks
+            scan_params["scan_shape"] = np.array([number_of_frames], dtype=int)
+        else:
+            scan_params["scan_shape"] = np.array([len(g) for g in grid], dtype=int)
+        scan_params["scan_command"] = self._get_scan_command(moving, grid)
+
+        self.positions = positions
+        self.grid = grid
+
+        return scan_params, sensors
+
+    def _get_theta(self, h5f, number_of_frames):
+        """The nominal positions of the fly-scanned motor, one per frame, or None if not stored."""
+        if self.THETA_NAME not in h5f:
+            return None
+        theta = h5f[self.THETA_NAME][()].astype(np.float64).ravel()
+        if theta.size == 0 or number_of_frames % theta.size != 0:
+            return None
+        # a fly scan that is repeated at each step of a second motor.
+        return np.tile(theta, number_of_frames // theta.size)
+
+    def _get_readbacks(self, h5f, number_of_frames):
+        """Per-frame readbacks of all the mapped motors that are stored once per frame."""
+        readbacks = {}
+        for name, path in self.motor_map.items():
+            if path in h5f and h5f[path].size == number_of_frames:
+                readbacks[name] = h5f[path][()].astype(np.float64).ravel()
+        return readbacks
+
+    def _get_moving_motors(self, readbacks, motor_names):
+        """Short names of the scanned motors."""
+        if motor_names is not None:
+            inverse = {path: name for name, path in self.motor_map.items()}
+            moving = [inverse.get(name, name) for name in motor_names]
+            for name in moving:
+                if name not in readbacks:
+                    raise ValueError(
+                        f"Could not find a per-frame readback for the motor {name}"
+                    )
+            return moving
+        return [
+            name
+            for name, values in readbacks.items()
+            if np.ptp(values) > self.motor_tolerance
+        ]
+
+    def _get_fly_motor(self, readbacks, moving, theta):
+        """The short name of the motor that exchange/theta describes.
+
+        This is the moving motor with the readback that follows theta the closest.
+        """
+        if theta is None or len(moving) == 0 or np.ptp(theta) == 0:
+            return None
+        if len(moving) == 1:
+            return moving[0]
+        correlation = [
+            abs(np.corrcoef(theta, readbacks[name])[0, 1]) for name in moving
+        ]
+        return moving[int(np.argmax(correlation))]
+
+    def _get_grid(self, positions, integrated_motors):
+        """The unique positions visited by each scanned motor.
+
+        The nominal positions of the fly-scanned motor are exact, so these are simply the
+        unique values. The remaining (stepped) motors are given by noisy readbacks, these are
+        grouped into the steps of the scan.
+
+        Returns:
+            :obj:`list` of :obj:`numpy.ndarray`: The sorted unique positions of each motor.
+        """
+        if len(positions) == 0:
+            return []
+        if len(positions) == 1:
+            # a 1D scan visits a new position at every frame.
+            return [np.sort(positions[0])]
+
+        number_of_frames = len(positions[0])
+        grid = [None] * len(positions)
+        known = 1
+        for i, (values, integrated) in enumerate(zip(positions, integrated_motors)):
+            if integrated:
+                grid[i] = np.unique(np.round(values, 6))
+                known *= len(grid[i])
+        missing = [i for i in range(len(positions)) if grid[i] is None]
+        for i in missing:
+            if len(missing) == 1 and number_of_frames % known == 0:
+                number_of_steps = number_of_frames // known
+            else:
+                number_of_steps = None
+            grid[i] = self._cluster(positions[i], number_of_steps)
+
+        if np.prod([len(g) for g in grid]) != number_of_frames:
+            raise ValueError(
+                f"The scanned motors visit {[len(g) for g in grid]} positions which does not "
+                f"match the {number_of_frames} frames of the scan."
+            )
+        return grid
+
+    def _cluster(self, values, number_of_steps=None):
+        """Group noisy readbacks of a stepped motor into the steps of the scan.
+
+        Args:
+            values (:obj:`numpy.ndarray`): The per-frame readbacks.
+            number_of_steps (:obj:`int`): The number of steps of the motor. Defaults to None,
+                in which case the readbacks are split at the gaps that are large compared to
+                the range of the scan.
+
+        Returns:
+            :obj:`numpy.ndarray`: The mean readback of each step in increasing order.
+        """
+        order = np.sort(values)
+        gaps = np.diff(order)
+        if number_of_steps is None:
+            split = np.flatnonzero(gaps > max(np.ptp(order) * 1e-2, 1e-9)) + 1
+        else:
+            split = np.sort(np.argsort(gaps)[::-1][: number_of_steps - 1]) + 1
+        return np.array([np.mean(group) for group in np.split(order, split)])
+
+    def _get_scan_command(self, moving, grid):
+        """A string summary of the scan. This is inferred, no command is stored in the file."""
+        if len(moving) == 0:
+            return "static (inferred)"
+        parts = [
+            f"{name} {g[0]:.6g} {g[-1]:.6g} {len(g)}" for name, g in zip(moving, grid)
+        ]
+        return "flyscan " + " ".join(parts) + " (inferred)"
+
+    def _get_invariant_motors(self, h5f, moving):
+        """Fetch the motors that are static during the scan.
+
+        Returns:
+            :obj:`dict`: The invariant motors, per-frame readbacks are averaged.
+        """
+        invariant_motors = {}
+        for name, path in self.motor_map.items():
+            if name not in moving and path in h5f:
+                invariant_motors[name] = float(np.mean(h5f[path][()]))
+        return invariant_motors
+
+    def _get_sensor_data(self, h5f):
+        """Fetch the per-frame monitors from the h5 file.
+
+        Returns:
+            :obj:`dict`: The sensor data.
+        """
+        sensors = {}
+        for sensor_name, h5_sensor_path in self.sensor_names.items():
+            if h5_sensor_path in h5f:
+                sensors[sensor_name] = h5f[h5_sensor_path][()]
+            else:
+                sensors[sensor_name] = None
+        return sensors
