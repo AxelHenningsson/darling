@@ -418,16 +418,17 @@ class APS20ID(object):
             "RotRX": "instrument/SMS/E/HR/RotRX",
             "RotRY": "instrument/SMS/E/HR/RotRY",
             "RotRZ": "instrument/SMS/E/HR/RotRZ",
-            # detector stage and detector hexapod (Zonda 2)
+            # detector stage
             "DetX": "instrument/DMS/DetX",
             "DetY": "instrument/DMS/DetY",
             "DetZ": "instrument/DMS/DetZ",
-            "zonda_x": "instrument/DMS/Zonda/x",
-            "zonda_y": "instrument/DMS/Zonda/y",
-            "zonda_z": "instrument/DMS/Zonda/z",
-            "zonda_rx": "instrument/DMS/Zonda/rx",
-            "zonda_ry": "instrument/DMS/Zonda/ry",
-            "zonda_rz": "instrument/DMS/Zonda/rz",
+            # objective lens hexapod (Zonda 2)
+            "obx": "instrument/DMS/Zonda/x",
+            "oby": "instrument/DMS/Zonda/y",
+            "obz": "instrument/DMS/Zonda/z",
+            "obrx": "instrument/DMS/Zonda/rx",
+            "obry": "instrument/DMS/Zonda/ry",
+            "obrz": "instrument/DMS/Zonda/rz",
             # beam and detector settings
             "energy": "instrument/HRM/Energy",
             "exposure_time": "instrument/Detector/DetAcqTime",
