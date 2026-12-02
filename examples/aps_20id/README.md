@@ -7,8 +7,8 @@ Each script handles one type of scan:
 |---|---|---|
 | `rocking.py` | 1D rocking | `samRx` |
 | `mosa.py` | 2D mosaicity | `samRx`, `samRz` |
-| `strain.py` | 2D theta-2theta strain | `samRx`, 2theta motor |
-| `strain_mosa.py` | 3D strain-mosaicity | `samRx`, `samRz`, 2theta motor |
+| `strain.py` | 2D theta-2theta strain | `samRx`, `obrx` |
+| `strain_mosa.py` | 3D strain-mosaicity | `samRx`, `samRz`, `obrx` |
 
 All of them run the same chain, implemented in `pipeline.py`:
 
@@ -65,10 +65,14 @@ scanned motors: ['instrument/SMS/E/HR/samRx', 'instrument/SMS/E/HR/samRz']
 If the wrong motors are picked, name them with `MOTORS = ["samRx", "samRz"]` (short names
 or h5 paths), this also sets the order of the motor dimensions.
 
-For the strain scans the 2theta motor is taken to be the scanned motor that is not on the
-sample stage. Select it with `STRAIN_MOTOR = "obrx"` if needed, and set `STRAIN_MOTOR_SCALE`
-if one unit of that motor is not one degree of 2theta. The relative strain map needs the
-nominal scattering angle of the reflection, `TWO_THETA`, in degrees.
+For the strain scans the scattering angle is `obrx`, the 2theta of the objective
+(`STRAIN_MOTOR = "obrx"`). With `STRAIN_MOTOR = "auto"` the scanned motor that is not on the
+sample stage is used instead. Set `STRAIN_MOTOR_SCALE` if one unit of the motor is not one
+degree of 2theta. The relative strain map needs the nominal scattering angle of the
+reflection, `TWO_THETA`, in degrees.
+
+`DetX`, `DetY` and `DetZ` are the positions of the 3DXRD detector, not of the detector that
+the scan was collected with.
 
 ## Background
 
@@ -103,7 +107,7 @@ For each scan three files are written, named `<sample>_<scan id>`:
 - `.png`: an overview figure of the main maps.
 
 The relative strain is `-(delta 2theta / 2) / tan(theta)`, where `delta 2theta` is the shift of
-the centre of mass of the 2theta motor from the median over the sample.
+the centre of mass of `obrx` from the median over the sample.
 
 ## Gaussian fits
 

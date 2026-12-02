@@ -1,6 +1,6 @@
 """Batch analysis of 2D theta-2theta strain scans collected at APS 20-ID.
 
-The sample is rocked (samRx) at each step of the motor that sets the scattering angle 2theta.
+The sample is rocked (samRx) at each step of obrx, the scattering angle 2theta of the objective.
 
 Set the parameters below and run the script. For each scan it writes to OUT_DIR:
 
@@ -38,9 +38,9 @@ OUT_DIR = "/home/s20a/cretton_dec26/analysis/strain"
 # None finds them from the data.
 MOTORS = None
 
-# the scanned motor that measures the scattering angle (2theta), e.g "obrx". With "auto" this
-# is the scanned motor that is not a motor of the sample stage.
-STRAIN_MOTOR = "auto"
+# the scanned motor that measures the scattering angle, obrx is the 2theta of the objective.
+# With "auto" this is the scanned motor that is not a motor of the sample stage.
+STRAIN_MOTOR = "obrx"
 
 # degrees of 2theta per unit of the strain motor
 STRAIN_MOTOR_SCALE = 1.0

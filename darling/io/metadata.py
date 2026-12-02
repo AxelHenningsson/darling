@@ -433,12 +433,13 @@ class APS20ID(object):
             "RotRX": "instrument/SMS/E/HR/RotRX",
             "RotRY": "instrument/SMS/E/HR/RotRY",
             "RotRZ": "instrument/SMS/E/HR/RotRZ",
-            # detector stage
+            # 3DXRD detector stage
             "DetX": "instrument/DMS/DetX",
             "DetY": "instrument/DMS/DetY",
             "DetZ": "instrument/DMS/DetZ",
-            # objective lens hexapod (Zonda 2). The rotations are listed first, when several
-            # axes move together the first one in this map represents the scan dimension.
+            # objective lens hexapod (Zonda 2), obrx is the scattering angle (2theta) of the
+            # objective. It is listed first, when several axes move together the first one
+            # in this map represents the scan dimension.
             "obrx": "instrument/DMS/Zonda/rx",
             "obry": "instrument/DMS/Zonda/ry",
             "obrz": "instrument/DMS/Zonda/rz",

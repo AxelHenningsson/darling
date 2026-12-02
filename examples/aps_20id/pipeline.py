@@ -233,13 +233,14 @@ def relative_strain(com_strain_motor, mask, two_theta, scale=1.0):
     return -np.radians(delta_two_theta / 2.0) / np.tan(theta)
 
 
-def strain_axis(dset, strain_motor="auto"):
+def strain_axis(dset, strain_motor="obrx"):
     """The motor dimension of the motor that measures the scattering angle.
 
     Args:
         dset (:obj:`darling.DataSet`): The data set.
-        strain_motor (:obj:`str`): Short name or h5 path of the motor, e.g "obrx". With "auto"
-            this is the scanned motor that is not a motor of the sample stage.
+        strain_motor (:obj:`str`): Short name or h5 path of the motor. Defaults to "obrx",
+            the 2theta of the objective. With "auto" this is the scanned motor that is not
+            a motor of the sample stage.
 
     Returns:
         :obj:`int`: The index of the motor among the scanned motors.
