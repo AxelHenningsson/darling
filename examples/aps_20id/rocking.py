@@ -1,0 +1,108 @@
+"""Batch analysis of 1D rocking scans (samRx) collected at APS 20-ID.
+
+Set the parameters below and run the script. For each scan it writes to OUT_DIR:
+
+    <sample>_<scan>.dar5      background subtracted data, load with darling.DataSet(path)
+    <sample>_<scan>_maps.h5   intensity, centre of mass, fwhm, peaks and Gaussian fit maps
+    <sample>_<scan>.png       overview figure
+"""
+
+import os
+
+import pipeline
+
+# =============================================================================================
+# Parameters
+# =============================================================================================
+
+# folder that holds the scan files of one sample
+DATA_DIR = "/home/s20a/cretton_dec26/gh2/test_gh2_10000"
+
+# the scans to process, one after the other. A scan is the number of its file.
+SCAN_IDS = ["522"]
+
+# folder to write the results to
+OUT_DIR = "/home/s20a/cretton_dec26/analysis/rocking"
+
+# the scanned motor(s) in the order of the motor dimensions, e.g ["samRx"].
+# None finds them from the data.
+MOTORS = None
+
+# detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
+ROI = None
+
+# how to remove the background:
+#   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
+#   "estimate"  estimate the noise from the scan itself (needs sparse diffraction signal)
+#   "auto"      "dark" when dark files exist, else "estimate"
+#   "none"      leave the data as it is (e.g the photon counting lambda detector)
+BACKGROUND = "auto"
+
+# readouts with a signal to noise ratio below these are set to zero, (primary, secondary).
+# see darling.filters.snr_threshold
+SNR = (5.0, 3.0)
+
+# number of peaks to keep for each pixel
+K = 3
+
+# fit a Gaussian with a linear background to the rocking curve of each pixel
+FIT = True
+
+# pixels with a summed intensity below this are left out of the maps and the fit
+MIN_INTENSITY = 0.0
+
+# replace results that already exist
+OVERWRITE = False
+
+# =============================================================================================
+
+PARAMETERS = {name: value for name, value in globals().items() if name.isupper()}
+
+for scan_id in SCAN_IDS:
+    name = pipeline.output_name(DATA_DIR, scan_id)
+    pipeline.log(f"=== {name} ===")
+    pipeline.check_output(OUT_DIR, name, OVERWRITE)
+
+    # load, clean and analyse
+    dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, ndim=1)
+    background_mean, background_sigma = pipeline.remove_background(dset, BACKGROUND, SNR, ROI)
+    maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY)
+    maps["background_mean"] = background_mean
+    maps["background_sigma"] = background_sigma
+    mask = maps["mask"]
+
+    motor = pipeline.motor_label(dset, 0)
+    panels = [
+        dict(image=maps["intensity"], title="summed intensity", cmap="magma", label="counts"),
+        dict(
+            image=pipeline.masked(maps["com"][..., 0], mask),
+            title=f"centre of mass {motor}",
+            cmap="jet",
+            label="degrees",
+        ),
+        dict(
+            image=pipeline.masked(maps["fwhm"][..., 0], mask),
+            title=f"FWHM {motor}",
+            cmap="plasma",
+            label="degrees",
+        ),
+    ]
+    if FIT:
+        # fit parameters: amplitude, sigma, mean, background slope, background intercept, success
+        success = mask & (maps["fit"][..., 5] == 1)
+        panels.append(
+            dict(
+                image=pipeline.masked(maps["fit"][..., 2], success),
+                title=f"Gaussian fit centre {motor}",
+                cmap="jet",
+                label="degrees",
+            )
+        )
+
+    # save the cleaned data (.dar5), the maps (.h5) and an overview figure (.png)
+    pipeline.save(dset, maps, PARAMETERS, OUT_DIR, name, OVERWRITE)
+    pipeline.figure(
+        panels,
+        os.path.join(OUT_DIR, name + ".png"),
+        suptitle=f"{name}: {dset.scan_params['scan_command']}",
+    )

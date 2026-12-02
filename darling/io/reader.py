@@ -306,7 +306,9 @@ class APSScan(Reader):
     the nominal positions of the fly-scanned motor in ``exchange/theta``. No scan command is
     stored, instead the scanned motors are found as the motors with a readback that varies from
     frame to frame. The scan id is the number of the scan file, i.e the scan stored in
-    ``test_gh2_10000_000522.h5`` has scan id "522".
+    ``test_gh2_10000_000522.h5`` has scan id "522". A scan that is spread over several files,
+    e.g a fly scan that is repeated at each step of a second motor, is loaded by giving a range
+    of file numbers, "522-540", or a comma separated list of file numbers, "522,525,528".
 
     NOTE: The readback of a fly-scanned motor is polled slower than the frame rate and is
     therefore not reliable. The nominal positions in ``exchange/theta`` are used for this motor.
@@ -352,7 +354,8 @@ class APSScan(Reader):
                 most recently loaded scan is used.
 
         Returns:
-            :obj:`numpy.ndarray`: The value from the h5 file.
+            :obj:`numpy.ndarray`: The value from the h5 file. When the scan is spread over
+                several files the values of all the files are concatenated.
         """
         if scan_id is None:
             if self.scan_params is None:
@@ -360,8 +363,11 @@ class APSScan(Reader):
             scan_id = self.scan_params["scan_id"]
             if isinstance(scan_id, list):
                 scan_id = scan_id[-1]
-        with h5py.File(self.config.get_file(scan_id), "r") as h5file:
-            return h5file[self.config.motor_path(key)][...]
+        values = []
+        for filename in self.config.get_files(scan_id):
+            with h5py.File(filename, "r") as h5file:
+                values.append(h5file[self.config.motor_path(key)][...])
+        return values[0] if len(values) == 1 else np.concatenate(values)
 
     def fetch_scan_motor(self, scan_id, scan_motor):
         """Fetch the value of a motor that is static within a scan but changes between scans.
@@ -375,7 +381,7 @@ class APSScan(Reader):
         """
         return float(np.mean(self.fetch(scan_motor, scan_id)))
 
-    def dark(self, scan_id, roi=None):
+    def dark(self, scan_id, roi=None, return_std=False):
         """Load the mean dark image of a scan.
 
         The dark frames are collected in separate files directly before and after the scan.
@@ -385,9 +391,12 @@ class APSScan(Reader):
             scan_id (:obj:`str`): The scan id of the scan (not of the dark files).
             roi (:obj:`tuple` of :obj:`int`): row_min row_max and column_min and column_max,
                 defaults to None, in which case the full detector is loaded.
+            return_std (:obj:`bool`): Also return the per-pixel standard deviation of the dark
+                frames. Defaults to False.
 
         Returns:
-            :obj:`numpy.ndarray`: The mean dark image of shape=(a,b) and type np.float32.
+            :obj:`numpy.ndarray`: The mean dark image of shape=(a,b) and type np.float32. With
+                return_std=True the standard deviation image of the same shape is also returned.
         """
         dark_files = self.config.get_dark_files(scan_id)
         if len(dark_files) == 0:
@@ -396,7 +405,7 @@ class APSScan(Reader):
             )
         r1, r2, c1, c2 = roi if roi else (None, None, None, None)
         frames = []
-        for dark_file in dark_files.values():
+        for dark_file in dark_files:
             with h5py.File(dark_file, "r") as h5f:
                 # depending on the detector the dark frames are stored either as
                 # data or as dark data, the other one is a single empty frame.
@@ -407,14 +416,20 @@ class APSScan(Reader):
                 ]
                 dset = max(candidates, key=lambda d: d.shape[0])
                 frames.append(dset[:, r1:r2, c1:c2])
-        return np.concatenate(frames, axis=0).mean(axis=0).astype(np.float32)
+        frames = np.concatenate(frames, axis=0)
+        mean = frames.mean(axis=0).astype(np.float32)
+        if return_std:
+            return mean, frames.std(axis=0).astype(np.float32)
+        return mean
 
     def __call__(self, scan_id, roi=None):
         """Load a scan
 
         Args:
             scan_id (:obj:`str`): scan id to load from, e.g "522" for the scan file numbered
-                000522. The file name of the scan may also be given.
+                000522. The file name of the scan may also be given. When the scan is spread
+                over several files the scan id is a range of file numbers, e.g "522-540", or
+                a comma separated list of file numbers, e.g "522,525,528".
             roi (:obj:`tuple` of :obj:`int`): row_min row_max and column_min and column_max,
                 defaults to None, in which case all data is loaded
 
@@ -437,17 +452,12 @@ class APSScan(Reader):
                 f"in scan {scan_id}. Use the motor_names argument to select the scanned motors."
             )
 
-        with h5py.File(self.scan_params["h5file"], "r") as h5f:
-            if roi:
-                r1, r2, c1, c2 = roi
-                data = h5f[self.scan_params["data_name"]][:, r1:r2, c1:c2]
-            else:
-                data = h5f[self.scan_params["data_name"]][:, :, :]
+        number_of_frames = int(np.sum(self.scan_params["frames_per_file"]))
 
         # ensure that the data is on a monotonically increasing grid (zigzag scans etc)
         if len(grid) == 0:
             # a motorless series of images, e.g darks
-            frame_indices = np.arange(data.shape[0])
+            frame_indices = np.arange(number_of_frames)
         elif len(grid) == 1:
             # the frames of a 1D scan are simply sorted by the motor position
             frame_indices = np.argsort(self.config.positions[0], kind="stable")
@@ -458,15 +468,29 @@ class APSScan(Reader):
                 for p, g in zip(self.config.positions, grid)
             ]
             flat = np.ravel_multi_index(steps, scan_shape)
-            if not np.array_equal(np.sort(flat), np.arange(data.shape[0])):
+            if not np.array_equal(np.sort(flat), np.arange(number_of_frames)):
                 raise ValueError(
                     f"The frames of scan {scan_id} do not fill the {scan_shape} motor grid."
                 )
             frame_indices = np.argsort(flat)
 
-        data = data[frame_indices]
-        data = data.reshape((*scan_shape, data.shape[-2], data.shape[-1]))
-        data = np.moveaxis(data, (-2, -1), (0, 1))
+        # the place of each frame in the sorted scan
+        destination = np.empty(number_of_frames, dtype=int)
+        destination[frame_indices] = np.arange(number_of_frames)
+
+        # the frames are read file by file straight into their place in the data array.
+        r1, r2, c1, c2 = roi if roi else (None, None, None, None)
+        data, first = None, 0
+        for h5file, n in zip(
+            self.scan_params["h5files"], self.scan_params["frames_per_file"]
+        ):
+            with h5py.File(h5file, "r") as h5f:
+                block = h5f[self.scan_params["data_name"]][:, r1:r2, c1:c2]
+            if data is None:
+                data = np.empty((*block.shape[1:], number_of_frames), block.dtype)
+            data[:, :, destination[first : first + n]] = np.moveaxis(block, 0, -1)
+            first += n
+        data = data.reshape((*data.shape[:2], *scan_shape))
 
         if len(grid) == 0:
             motors = np.array([], dtype=np.float32)

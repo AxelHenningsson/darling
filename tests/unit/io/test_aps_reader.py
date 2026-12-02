@@ -232,6 +232,120 @@ class TestAPSReaders(unittest.TestCase):
             )
         self.assertEqual(list(dset.scan_params["scan_shape"]), [m, n])
 
+    def test_scan_spread_over_files(self):
+        # a 3D scan stored as one rocking scan file per step of samRz and of a third motor
+        # that is only stored as a single snapshot value in each file.
+        m, n, o = 12, 3, 2
+        rz = np.array([0.0, 0.1, 0.2])
+        tth = np.array([10.0, 10.02])
+        third = "instrument/DMS/Zonda/rx"
+        images = self._images(m * n * o).reshape(m, n, o, self.rows, self.cols)
+        number = 60
+        for k in range(o):
+            for j in range(n):
+                path = self._path(f"sample_{number:06d}.h5")
+                _write_scan(
+                    path,
+                    images[:, j, k],
+                    {"samRx": self.theta + 0.03, "samRz": np.full(m, rz[j])},
+                    theta=self.theta,
+                )
+                with h5py.File(path, "a") as f:
+                    f[third] = np.array([tth[k]])
+                _write_scan(
+                    self._path(f"sample_dark_before_{number - 1:06d}.h5"),
+                    self.dark_before,
+                    {},
+                    darks=self.dark_before,
+                )
+                number += 2
+
+        # the 3D scan, the third motor is found automatically as obrx
+        reader = darling.io.reader.APSScan(self.directory)
+        data, motors = reader("60-70")
+        self.assertEqual(data.shape, (self.rows, self.cols, m, n, o))
+        self.assertEqual(motors.shape, (3, m, n, o))
+        self.assertTrue(data.flags["C_CONTIGUOUS"])
+        np.testing.assert_allclose(motors[0, :, 0, 0], self.theta, atol=1e-6)
+        np.testing.assert_allclose(motors[1, 0, :, 0], rz, atol=1e-6)
+        np.testing.assert_allclose(motors[2, 0, 0, :], tth, atol=1e-5)
+        np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1, 2), (2, 3, 4)))
+        self.assertEqual(
+            reader.scan_params["motor_names"],
+            ["instrument/SMS/E/HR/samRx", "instrument/SMS/E/HR/samRz", third],
+        )
+        self.assertEqual(len(reader.config.get_dark_files("60-70")), 6)
+        np.testing.assert_allclose(reader.dark("60-70"), 2.0)
+        mean, std = reader.dark("60-70", return_std=True)
+        np.testing.assert_allclose(std, 0.0)
+        self.assertEqual(reader.fetch("samRz").shape, (m * n * o,))
+
+        # a 2D slice of it, as a list of files and through the DataSet
+        reader = darling.io.reader.APSMosaScan(self.directory)
+        dset = darling.DataSet(reader, scan_id="60,62,64")
+        self.assertEqual(dset.data.shape, (self.rows, self.cols, m, n))
+        np.testing.assert_array_equal(
+            dset.data, np.moveaxis(images[:, :, 0], (0, 1), (2, 3))
+        )
+
+        # the motors can be given as full h5 paths and in any order
+        reader = darling.io.reader.APSScan(
+            self.directory, motor_names=[third, "samRx", "samRz"]
+        )
+        data, motors = reader("60-70")
+        self.assertEqual(data.shape, (self.rows, self.cols, o, m, n))
+        np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1, 2), (3, 4, 2)))
+
+    def test_coupled_motors(self):
+        # a strain scan where the objective hexapod follows the scattering angle with
+        # two of its axes at once. These make up a single scan dimension.
+        m, n = 12, 4
+        tth = np.linspace(10.0, 10.03, n)
+        images = self._images(m * n).reshape(m, n, self.rows, self.cols)
+        for j in range(n):
+            path = self._path(f"sample_{80 + j:06d}.h5")
+            _write_scan(
+                path, images[:, j], {"samRx": self.theta + 0.03}, theta=self.theta
+            )
+            with h5py.File(path, "a") as f:
+                f["instrument/DMS/Zonda/rx"] = np.full(m, tth[j])
+                f["instrument/DMS/Zonda/y"] = np.full(m, 100 * np.tan(np.radians(tth[j])))
+                f["instrument/DMS/SomeNewMotor"] = np.full(m, -2 * tth[j])
+                f["instrument/SMS/E/HL/tilt1"] = self.rng.choice([-7.0, 0.0], size=m)
+
+        reader = darling.io.reader.APSScan(self.directory)
+        data, motors = reader("80-83")
+        self.assertEqual(data.shape, (self.rows, self.cols, m, n))
+        np.testing.assert_allclose(motors[1, 0, :], tth, atol=1e-5)
+        np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1), (2, 3)))
+        params = reader.scan_params
+        self.assertEqual(
+            params["motor_names"],
+            ["instrument/SMS/E/HR/samRx", "instrument/DMS/Zonda/rx"],
+        )
+        self.assertEqual(
+            params["coupled_motors"],
+            {
+                "instrument/DMS/Zonda/rx": [
+                    "instrument/DMS/Zonda/y",
+                    "instrument/DMS/SomeNewMotor",
+                ]
+            },
+        )
+
+    def test_theta_only(self):
+        # the readbacks do not have one value per frame, the scan is described by theta alone
+        path = self._path("sample_000090.h5")
+        _write_scan(path, self.rocking, {}, theta=self.theta[::-1].copy())
+        with h5py.File(path, "a") as f:
+            del f["instrument/SMS/E/HR/samRx"]
+            f["instrument/SMS/E/HR/samRx"] = np.linspace(-1, 1, 17)
+        reader = darling.io.reader.APSRockingScan(self.directory)
+        data, motors = reader("90")
+        np.testing.assert_allclose(motors[0], self.theta, atol=1e-6)
+        np.testing.assert_array_equal(data, np.moveaxis(self.rocking[::-1], 0, -1))
+        self.assertEqual(reader.scan_params["motor_names"], ["exchange/theta"])
+
     def test_motorless(self):
         reader = darling.io.reader.APSScan(self.directory)
         data, motors = reader("sample_dark_after_000013.h5")
