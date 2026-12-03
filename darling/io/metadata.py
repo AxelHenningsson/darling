@@ -363,9 +363,9 @@ class APS20ID(object):
 
     At 20-ID every scan is written to its own h5 file in a common folder. The files are named
     ``<sample>_<number>[.<detector>].h5``, e.g ``test_gh2_10000_000522.h5`` or
-    ``test_lambda750k_10000_000458.lmd.h5``. Dark frames are collected as h5 files in the
-    separate folders ``<dataset>_dark_before`` and ``<dataset>_dark_after`` next to the data
-    folder ``<dataset>``. Inside each file the layout is
+    ``test_lambda750k_10000_000458.lmd.h5``. Dark frames are collected in separate files in the
+    same folder, numbered in sequence with the scan: ``<sample>_dark_before_<number - 1>.h5``
+    and ``<sample>_dark_after_<number + 1>.h5``. Inside each file the layout is
 
     .. code-block:: bash
 
@@ -576,36 +576,21 @@ class APS20ID(object):
             return [self.get_file(number.strip()) for number in scan_id.split(",")]
         return [self.get_file(scan_id)]
 
-    def get_dark_folders(self):
-        """Find the folders that hold the dark frames of the scans in the data folder.
-
-        The dark frames of the scans in the folder ``<dataset>`` are stored as h5 files in the
-        folders ``<dataset>_dark_before`` and ``<dataset>_dark_after``, next to the data
-        folder (``_darks_before`` and ``_darks_after`` are also recognised).
-
-        Returns:
-            :obj:`list` of :obj:`str`: Absolute paths to the dark folders that exist.
-        """
-        directory = os.path.abspath(self.directory)
-        folders = []
-        for when in ("before", "after"):
-            for dark in ("dark", "darks"):
-                folder = f"{directory}_{dark}_{when}"
-                if os.path.isdir(folder):
-                    folders.append(folder)
-        return folders
-
     def get_dark_files(self, scan_id):
-        """Find the dark files of a scan.
+        """Find the dark files that were collected directly before and after a scan.
 
-        The dark frames are stored as h5 files in the folders ``<dataset>_dark_before`` and
-        ``<dataset>_dark_after`` next to the data folder ``<dataset>``, see get_dark_folders().
-        All the h5 files in these folders are dark files of all the scans in the data folder.
+        The dark files are in the same folder as the scan files and are numbered in sequence
+        with them. The dark collected before scan number N is numbered N-1 and carries
+        ``dark_before`` in its file name, the dark collected after is numbered N+1 and carries
+        ``dark_after``, e.g
 
-        Dark files inside of the data folder itself are also found: the dark collected before
-        scan number N is numbered N-1 and carries ``dark_before`` in its file name, the dark
-        collected after is numbered N+1 and carries ``dark_after``. When the scan is made up of
-        several files the dark files of all of these are returned.
+        .. code-block:: bash
+
+            data_dark_before_001167.h5
+            data_001168.h5
+            data_dark_after_001169.h5
+
+        When the scan is made up of several files the dark files of all of these are returned.
 
         Args:
             scan_id (:obj:`str`): The scan id of the scan, see get_files().
@@ -613,17 +598,12 @@ class APS20ID(object):
         Returns:
             :obj:`list` of :obj:`str`: Absolute paths to the dark files that were found.
         """
-        dark_files = []
-        for folder in self.get_dark_folders():
-            for filename in sorted(os.listdir(folder)):
-                if filename.endswith((".h5", ".hdf5")) and not filename.startswith("."):
-                    dark_files.append(os.path.join(folder, filename))
-
         numbers = [
             int(self._file_pattern.match(os.path.basename(f)).group("number"))
             for f in self.get_files(scan_id)
             if self._file_pattern.match(os.path.basename(f))
         ]
+        dark_files = []
         for n, is_dark, filename in self._files():
             before = "dark_before" in filename and (n + 1) in numbers
             after = "dark_after" in filename and (n - 1) in numbers

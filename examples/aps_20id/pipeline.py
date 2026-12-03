@@ -88,8 +88,8 @@ def remove_background(dset, mode, snr, roi):
         dark_files = reader.config.get_dark_files(scan_id)
         mean, sigma = reader.dark(scan_id, roi=roi, return_std=True)
         log(f"background: mean of the dark frames in {len(dark_files)} dark file(s)")
-        for folder in sorted({os.path.dirname(f) for f in dark_files}):
-            log(f"background: darks from {folder}")
+        names = [os.path.basename(f) for f in dark_files]
+        log(f"background: darks from {', '.join(names[:4])}{' ...' if len(names) > 4 else ''}")
     elif mode == "estimate":
         mean, sigma = darling.properties.estimate_white_noise(dset.data)
         log("background: white noise estimated from the scan itself")

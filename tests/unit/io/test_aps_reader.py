@@ -134,45 +134,19 @@ class TestAPSReaders(unittest.TestCase):
         np.testing.assert_allclose(dark, 3.0)
         self.assertEqual(reader.dark("12", roi=(1, 4, 2, 7)).shape, (3, 5))
 
-    def test_dark_folders(self):
-        # the darks are h5 files in <dataset>_dark_before and <dataset>_dark_after
-        root = tempfile.mkdtemp()
-        try:
-            folder = os.path.join(root, "sample")
-            os.makedirs(folder)
-            _write_scan(
-                os.path.join(folder, "sample_000012.h5"),
-                self.rocking,
-                {"samRx": self.theta},
-                theta=self.theta,
-            )
-            reader = darling.io.reader.APSRockingScan(folder)
-            self.assertEqual(reader.config.get_dark_files("12"), [])
-            with self.assertRaises(FileNotFoundError):
-                reader.dark("12")
-
-            for when, darks in (("before", self.dark_before), ("after", self.dark_after)):
-                dark_folder = os.path.join(root, f"sample_dark_{when}")
-                os.makedirs(dark_folder)
-                _write_scan(
-                    os.path.join(dark_folder, f"sample_dark_{when}_000001.h5"),
-                    darks,
-                    {},
-                    darks=darks,
-                    dark_in_data_dark=when == "before",
-                )
-
-            # a trailing slash on the data folder must not hide the dark folders
-            for path in (folder, folder + os.sep):
-                reader = darling.io.reader.APSRockingScan(path)
-                self.assertEqual(len(reader.config.get_dark_folders()), 2)
-                self.assertEqual(len(reader.config.get_dark_files("12")), 2)
-                mean, std = reader.dark("12", return_std=True)
-                np.testing.assert_allclose(mean, 3.0)
-                np.testing.assert_allclose(std, 1.0)
-            self.assertEqual(reader.scan_ids(), ["12"])
-        finally:
-            shutil.rmtree(root)
+    def test_dark_sequence(self):
+        # darks are numbered directly before and after the scan, other darks are not used
+        other = np.full((5, self.rows, self.cols), 100, dtype=np.uint16)
+        _write_scan(self._path("sample_dark_before_000020.h5"), other, {}, darks=other)
+        reader = darling.io.reader.APSRockingScan(self.directory)
+        names = [os.path.basename(f) for f in reader.config.get_dark_files("12")]
+        self.assertEqual(
+            sorted(names), ["sample_dark_after_000013.h5", "sample_dark_before_000011.h5"]
+        )
+        mean, std = reader.dark("12", return_std=True)
+        np.testing.assert_allclose(mean, 3.0)
+        np.testing.assert_allclose(std, 1.0)
+        self.assertEqual(reader.scan_ids(), ["12"])
 
     def test_fetch(self):
         reader = darling.io.reader.APSRockingScan(self.directory)

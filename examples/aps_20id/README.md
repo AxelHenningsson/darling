@@ -112,9 +112,10 @@ the sample are all strain and 0 when they are all lattice rotation.
 
 `BACKGROUND` selects how the background is removed:
 
-- `dark`: the mean and standard deviation of the dark frames. The darks of the data folder
-  `<dataset>` are all the h5 files in the folders `<dataset>_dark_before` and
-  `<dataset>_dark_after` next to it.
+- `dark`: the mean and standard deviation of the dark frames. The darks are in the same
+  folder as the scan and numbered in sequence with it: `data_dark_before_001167.h5`,
+  `data_001168.h5`, `data_dark_after_001169.h5`. For a scan over several files the darks
+  next to each of its files are all used.
 - `estimate`: estimated from the scan itself (`darling.properties.estimate_white_noise`),
   this needs the diffraction signal to be sparse.
 - `auto` (default): `dark` when dark files exist, else `estimate`.
