@@ -65,6 +65,16 @@ def load(data_dir, scan_id, motors, roi, ndim, frames_per_position=None):
         log(f"summed {repeats} frames at each motor position")
     for motor, followers in dset.scan_params.get("coupled_motors", {}).items():
         log(f"moving together with {motor}: {followers}")
+    for motor, info in dset.scan_params.get("stepped_by", {}).items():
+        how = (
+            "the mean of its readback at each step"
+            if info["positions"] == "mean"
+            else "a straight line through its readback, which does not change steadily"
+        )
+        log(f"the steps of {motor} were found from {info['motor']}, its positions are {how}")
+        axis = dset.scan_params["motor_names"].index(motor)
+        values = np.unique(dset.motors[axis])
+        log(f"{os.path.basename(motor)} positions: {np.array2string(values, precision=6)}")
     log(f"data shape {dset.data.shape}, {dset.data.dtype}, {dset.data.nbytes / 1e9:.2f} GB")
     return dset
 

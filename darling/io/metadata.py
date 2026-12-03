@@ -698,7 +698,8 @@ class APS20ID(object):
                 scan_params["invariant_motors"], scan_params["coupled_motors"],
                 scan_params["fly_motor"],
                 scan_params["h5file"], scan_params["h5files"],
-                scan_params["frames_per_file"], scan_params["frames_per_position"]
+                scan_params["frames_per_file"], scan_params["frames_per_position"],
+                scan_params["stepped_by"]
             :obj:`dict`: sensors, dictionary of per-frame monitor values.
         """
         h5files = self.get_files(scan_id)
@@ -745,8 +746,15 @@ class APS20ID(object):
             moving, coupled = self._drop_followers(
                 readbacks, moving, coupled, fly_motor, theta
             )
+            moving, coupled, stepped_by = self._prefer_mapped_motors(
+                readbacks, moving, coupled, fly_motor, theta
+            )
         else:
-            coupled = {}
+            coupled, stepped_by = {}, {}
+        scan_params["stepped_by"] = {
+            self.motor_path(name): dict(info, motor=self.motor_path(info["motor"]))
+            for name, info in stepped_by.items()
+        }
         scan_params["coupled_motors"] = {
             self.motor_path(name): [self.motor_path(other) for other in others]
             for name, others in coupled.items()
@@ -920,6 +928,21 @@ class APS20ID(object):
         if len(moving) < 2 or fills(moving):
             return moving, coupled
 
+        # a motor that moves together with a scanned motor may show the steps of the scan
+        # where the scanned motor itself does not, e.g when its readback is unsteady.
+        options = [
+            [name] if name == fly_motor else [name] + coupled.get(name, [])
+            for name in moving
+        ]
+        for choice in itertools.product(*options):
+            if list(choice) != list(moving) and fills(list(choice)):
+                swapped = {}
+                for name, chosen in zip(moving, choice):
+                    others = [o for o in [name] + coupled.get(name, []) if o != chosen]
+                    if len(others) > 0:
+                        swapped[chosen] = others
+                return list(choice), swapped
+
         # the fly motor is always a scan dimension, unmapped motors are the first to go.
         droppable = [name for name in moving if name != fly_motor]
         droppable = sorted(droppable, key=lambda name: name in self.motor_map)
@@ -939,6 +962,74 @@ class APS20ID(object):
                     coupled[leader] += coupled.pop(name, [])
                 return kept, coupled
         return moving, coupled
+
+    def _prefer_mapped_motors(self, readbacks, moving, coupled, fly_motor, theta):
+        """Name a scan dimension by a motor of the motor map when it is led by another motor.
+
+        The readback of a scanned motor can be too unsteady to tell its steps apart, while
+        a motor that is moved along with it shows them clearly, e.g the objective 2theta
+        (obrx) and the detector that follows it. The scan dimension is then found from the
+        second motor. Here such a dimension is handed back to the mapped motor: its position
+        at each step is the mean of its readback over the frames of the step. If these means
+        do not increase or decrease steadily over the steps a straight line through them is
+        used instead. The positions in readbacks are replaced by these step positions.
+
+        Returns:
+            :obj:`list` of :obj:`str`: The motors that each make up a scan dimension.
+            :obj:`dict`: The motors that follow each of these.
+            :obj:`dict`: For each renamed dimension, the motor that its steps were found
+                from ("motor"), how its positions were set ("positions", "mean" or "fit")
+                and the largest deviation of the step means from the fitted line
+                ("deviation").
+        """
+        stepped_by = {}
+        unmapped = [
+            name
+            for name in moving
+            if name not in self.motor_map
+            and name != fly_motor
+            and any(other in self.motor_map for other in coupled.get(name, []))
+        ]
+        if len(unmapped) == 0:
+            return moving, coupled, stepped_by
+
+        positions = [
+            theta if (name == fly_motor and theta is not None) else readbacks[name]
+            for name in moving
+        ]
+        try:
+            grid = self._get_grid(
+                positions, [name == fly_motor for name in moving], self.frames_per_position
+            )
+        except ValueError:
+            return moving, coupled, stepped_by
+
+        moving = list(moving)
+        coupled = {name: list(others) for name, others in coupled.items()}
+        for leader in unmapped:
+            i = moving.index(leader)
+            follower = [name for name in self.motor_map if name in coupled[leader]][0]
+            step = np.argmin(np.abs(positions[i][:, None] - grid[i][None, :]), axis=1)
+            means = np.array(
+                [readbacks[follower][step == k].mean() for k in range(len(grid[i]))]
+            )
+            if len(means) < 2:
+                continue
+            line = np.polyval(np.polyfit(grid[i], means, 1), grid[i])
+            steady = np.all(np.diff(means) > 0) or np.all(np.diff(means) < 0)
+            if not steady and line[0] == line[-1]:
+                continue
+            readbacks[follower] = (means if steady else line)[step]
+            moving[i] = follower
+            coupled[follower] = [leader] + [
+                name for name in coupled.pop(leader) if name != follower
+            ]
+            stepped_by[follower] = dict(
+                motor=leader,
+                positions="mean" if steady else "fit",
+                deviation=float(np.abs(means - line).max()),
+            )
+        return moving, coupled, stepped_by
 
     def _get_readbacks(self, h5f, number_of_frames, candidates):
         """Per-frame positions of the candidate motors.

@@ -513,6 +513,39 @@ class TestAPSReaders(unittest.TestCase):
         finally:
             shutil.rmtree(root)
 
+    def test_strain_scan_with_unsteady_two_theta(self):
+        # the readback of the objective 2theta (obrx) drifts while the frames are taken, so
+        # that its steps can not be told apart. The detector that is moved along with it
+        # shows the steps, the scan dimension is still named obrx.
+        m, n = 12, 5
+        tth = -0.105 + 1e-3 * np.arange(n)
+        detector_y = 10.0 + 0.5 * np.arange(n)
+        images = self._images(m * n).reshape(n, m, self.rows, self.cols)
+        drift = np.linspace(-0.9e-3, 0.9e-3, m)
+        for k in range(n):
+            path = self._path(f"unsteady_tth{k:02d}_{400 + k:06d}.h5")
+            _write_scan(path, images[k], {"samRx": self.theta + 0.03}, theta=self.theta)
+            with h5py.File(path, "a") as f:
+                f["instrument/DMS/Zonda/rx"] = tth[k] + drift
+                f["instrument/DMS/D4_1/y"] = np.array([detector_y[k]])
+
+        reader = darling.io.reader.APSScan(self.directory)
+        data, motors = reader("unsteady_tth*")
+        self.assertEqual(
+            reader.scan_params["motor_names"],
+            ["instrument/SMS/E/HR/samRx", "instrument/DMS/Zonda/rx"],
+        )
+        self.assertEqual(
+            reader.scan_params["coupled_motors"],
+            {"instrument/DMS/Zonda/rx": ["instrument/DMS/D4_1/y"]},
+        )
+        info = reader.scan_params["stepped_by"]["instrument/DMS/Zonda/rx"]
+        self.assertEqual(info["motor"], "instrument/DMS/D4_1/y")
+        self.assertEqual(info["positions"], "mean")
+        self.assertEqual(data.shape, (self.rows, self.cols, m, n))
+        np.testing.assert_allclose(motors[1, 0, :], tth, atol=1e-6)
+        np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1), (3, 2)))
+
     def test_coupled_motors(self):
         # a strain scan where the objective hexapod follows the scattering angle with
         # two of its axes at once. These make up a single scan dimension.
