@@ -12,6 +12,7 @@ scan command is stored.
 
 import fnmatch
 import glob
+import itertools
 import os
 import re
 
@@ -730,6 +731,9 @@ class APS20ID(object):
             moving, coupled = self._get_independent_motors(
                 readbacks, moving, fly_motor, theta
             )
+            moving, coupled = self._drop_followers(
+                readbacks, moving, coupled, fly_motor, theta
+            )
         else:
             coupled = {}
         scan_params["coupled_motors"] = {
@@ -857,6 +861,72 @@ class APS20ID(object):
             else:
                 independent.append(name)
         return independent, coupled
+
+    def _fills_grid(self, positions, grid):
+        """True if the frames fill the motor grid with the same number of frames per point."""
+        if len(grid) == 0:
+            return True
+        number_of_frames = len(positions[0])
+        number_of_positions = int(np.prod([len(g) for g in grid]))
+        if len(grid) == 1 and number_of_positions == number_of_frames:
+            return True
+        steps = [
+            np.argmin(np.abs(p[:, None] - g[None, :]), axis=1)
+            for p, g in zip(positions, grid)
+        ]
+        flat = np.ravel_multi_index(steps, [len(g) for g in grid])
+        counts = np.bincount(flat, minlength=number_of_positions)
+        return bool(np.all(counts == counts[0]) and counts[0] > 0)
+
+    def _drop_followers(self, readbacks, moving, coupled, fly_motor, theta):
+        """Remove moving motors that are not a dimension of the scan.
+
+        A motor that follows another one step for step, e.g a detector that is moved along
+        with the scattering angle of the objective, moves but does not add a dimension to the
+        scan: with it the frames do not fill the motor grid. When this is the case the
+        smallest set of motors is removed that makes the frames fill the grid. Motors outside
+        of the motor map are removed first. The removed motors are listed as coupled to the
+        remaining motor that they follow the closest.
+
+        Returns:
+            :obj:`list` of :obj:`str`: The motors that each make up a scan dimension.
+            :obj:`dict`: The motors that follow each of these.
+        """
+
+        def position(name):
+            return theta if (name == fly_motor and theta is not None) else readbacks[name]
+
+        def fills(names):
+            positions = [position(name) for name in names]
+            integrated = [name == fly_motor for name in names]
+            try:
+                grid = self._get_grid(positions, integrated, self.frames_per_position)
+            except ValueError:
+                return False
+            return self._fills_grid(positions, grid)
+
+        if len(moving) < 2 or fills(moving):
+            return moving, coupled
+
+        # the fly motor is always a scan dimension, unmapped motors are the first to go.
+        droppable = [name for name in moving if name != fly_motor]
+        droppable = sorted(droppable, key=lambda name: name in self.motor_map)
+        for number in range(1, len(droppable) + (fly_motor is not None)):
+            for dropped in itertools.combinations(droppable, number):
+                kept = [name for name in moving if name not in dropped]
+                if not fills(kept):
+                    continue
+                coupled = {name: list(others) for name, others in coupled.items()}
+                for name in dropped:
+                    correlation = [
+                        abs(np.corrcoef(position(leader), readbacks[name])[0, 1])
+                        for leader in kept
+                    ]
+                    leader = kept[int(np.nanargmax(correlation))]
+                    coupled.setdefault(leader, []).append(name)
+                    coupled[leader] += coupled.pop(name, [])
+                return kept, coupled
+        return moving, coupled
 
     def _get_readbacks(self, h5f, number_of_frames, candidates):
         """Per-frame positions of the candidate motors.

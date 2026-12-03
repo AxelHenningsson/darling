@@ -448,6 +448,7 @@ class TestAPSReaders(unittest.TestCase):
         tth = 8.3 + 0.01 * np.arange(n)
         images = self._images(m * n).reshape(n, m, self.rows, self.cols)
         darks = np.full((5, self.rows, self.cols), 7, dtype=np.uint16)
+        detector_y = np.array([10.0, 10.4, 10.5, 11.3])
 
         def write(folder, k, number):
             name = f"strain_tth{k:02d}"
@@ -461,6 +462,9 @@ class TestAPSReaders(unittest.TestCase):
             _write_scan(path, images[k], {"samRx": self.theta + 0.03}, theta=self.theta)
             with h5py.File(path, "a") as f:
                 f["instrument/DMS/Zonda/rx"] = np.array([tth[k]])
+                # the detector is moved along with the objective at each step of 2theta,
+                # but not in proportion to it.
+                f["instrument/DMS/D4_1/y"] = np.array([detector_y[k]])
             _write_scan(
                 os.path.join(folder, f"{name}_dark_after_{number + 1:06d}.h5"),
                 darks,
@@ -471,6 +475,11 @@ class TestAPSReaders(unittest.TestCase):
         def check(reader, scan_id):
             data, motors = reader(scan_id)
             names = reader.scan_params["motor_names"]
+            # the detector follows the objective, it is not a dimension of the scan
+            self.assertEqual(
+                reader.scan_params["coupled_motors"],
+                {"instrument/DMS/Zonda/rx": ["instrument/DMS/D4_1/y"]},
+            )
             self.assertEqual(
                 names, ["instrument/SMS/E/HR/samRx", "instrument/DMS/Zonda/rx"]
             )
