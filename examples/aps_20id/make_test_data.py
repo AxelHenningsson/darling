@@ -3,8 +3,8 @@
     python make_test_data.py /tmp/aps_test_data
 
 The intensities are taken from the example data sets that ship with darling (collected at ESRF
-ID03) and are written as 20-ID style files: one fly scan in samRx per file, with dark files
-before and after. The motor positions are those of the ID03 scans, the values carry no meaning
+ID03) and are written as 20-ID style files: one fly scan in samRx per file, with the dark
+files in the folders <sample>_darks_before and <sample>_darks_after. The motor positions are those of the ID03 scans, the values carry no meaning
 for 20-ID. Four samples are written:
 
     rocking/       scan 100          1D,  samRx
@@ -87,14 +87,18 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng)
     def dark_frames():
         return np.clip(np.round(rng.normal(mean, sigma, size=shape)), 0, None).astype(data.dtype)
 
+    # the darks are in their own folders next to the data folder
+    for when in ("before", "after"):
+        dark_folder = f"{folder}_darks_{when}"
+        os.makedirs(dark_folder, exist_ok=True)
+        write_file(os.path.join(dark_folder, f"{sample}_darks_{when}_000001.h5"), dark_frames(), True)
+
     number = 100
     first = number
     for index in np.ndindex(*data.shape[3:]):
         stepped = {path: values[i] for path, values, i in zip(stepped_paths, stepped_values, index)}
         frames = np.moveaxis(data[(slice(None), slice(None), slice(None), *index)], -1, 0)
-        write_file(os.path.join(folder, f"{sample}_dark_before_{number - 1:06d}.h5"), dark_frames(), True)
         write_file(os.path.join(folder, f"{sample}_{number:06d}.h5"), frames, False, stepped, fly)
-        write_file(os.path.join(folder, f"{sample}_dark_after_{number + 1:06d}.h5"), dark_frames(), True)
         last = number
         number += 3
     scan_id = str(first) if first == last else f"{first}-{last}"

@@ -35,7 +35,7 @@ MOTORS = None
 ROI = None
 
 # how to remove the background:
-#   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
+#   "dark"      mean of the dark frames in the folders <DATA_DIR>_darks_before / _darks_after
 #   "estimate"  estimate the noise from the scan itself (needs sparse diffraction signal)
 #   "auto"      "dark" when dark files exist, else "estimate"
 #   "none"      leave the data as it is (e.g the photon counting lambda detector)

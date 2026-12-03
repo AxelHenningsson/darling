@@ -43,15 +43,39 @@ STRAIN_MOTOR = "obrx"
 # degrees of 2theta per unit of the strain motor
 STRAIN_MOTOR_SCALE = 1.0
 
-# nominal scattering angle 2theta of the reflection in degrees. With None the relative strain
-# map is skipped and only the centre of mass maps are written.
-TWO_THETA = None
+# the material and the reflection, these give the Bragg angle theta that converts the shift in
+# 2theta to strain. Unit cell as [a, b, c, alpha, beta, gamma] in Angstrom and degrees.
+UNIT_CELL = [2.8665, 2.8665, 2.8665, 90.0, 90.0, 90.0]  # bcc iron
+HKL = (1, 1, 0)
+
+# x-ray energy in keV. None uses the energy stored in the scan file.
+ENERGY = None
+
+# The centre of mass of the strain motor (2theta) is corrected before the strain is computed:
+#
+# gradient (a linear ramp) over the detector.
+#   True            fit the gradient over the pixels that hold signal and remove it
+#   False           leave it in
+#   (1e-6, -2e-6)   remove this gradient (units of the strain motor per pixel, along the rows
+#                   and along the columns), e.g the values fitted on a reference scan
+# NOTE: a fitted gradient also removes a real strain gradient over the field of view.
+CORRECT_GRADIENT = True
+
+# The centre of mass of the rocking angle (theta) holds both the lattice rotation and the
+# strain. From Braggs law a strain moves theta by half of what it moves 2theta, this part is
+# removed to leave the lattice rotation.
+ROCKING_MOTOR = "samRx"
+
+# shift of the rocking motor per degree of shift in 2theta under strain. 0.5 from Braggs law,
+# -0.5 when the rocking motor and the strain motor turn in opposite directions. The log prints
+# the slope that is measured between the two maps as a check. 0 switches the correction off.
+ROCKING_PER_TWO_THETA = 0.5
 
 # detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
 ROI = None
 
 # how to remove the background:
-#   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
+#   "dark"      mean of the dark frames in the folders <DATA_DIR>_darks_before / _darks_after
 #   "estimate"  estimate the noise from the scan itself (needs sparse diffraction signal)
 #   "auto"      "dark" when dark files exist, else "estimate"
 #   "none"      leave the data as it is (e.g the photon counting lambda detector)
@@ -93,8 +117,45 @@ for scan_id in SCAN_IDS:
     strain_axis = pipeline.strain_axis(dset, STRAIN_MOTOR)
     mosa_axes = [axis for axis in range(3) if axis != strain_axis]
 
-    # the rgb mosaicity map from the centre of mass of the two sample rotations
-    rgb, colorkey, colorgrid = pipeline.mosa_rgb(maps["com"][..., mosa_axes], mask)
+    # the scattering angle of the reflection from the material and the energy
+    two_theta = pipeline.bragg_two_theta(dset, UNIT_CELL, HKL, ENERGY)
+
+    # remove the gradient over the detector from the centre of mass of the strain motor
+    corrected, correction = pipeline.correct_two_theta(
+        maps["com"], strain_axis, [], mask, coupling=False, gradient=CORRECT_GRADIENT
+    )
+    maps["com_strain_motor_corrected"] = corrected
+    pipeline.log(f"gradient per row and per column: {correction['gradient']}")
+
+    # strain from the shift in 2theta: delta 2theta = -2 * strain * tan(theta)
+    shift = pipeline.delta_two_theta(corrected, mask, STRAIN_MOTOR_SCALE)
+    uncorrected_shift = pipeline.delta_two_theta(maps["com"][..., strain_axis], mask, STRAIN_MOTOR_SCALE)
+    maps["delta_two_theta"] = shift
+    maps["relative_strain"] = pipeline.relative_strain(shift, two_theta)
+    maps["relative_strain_uncorrected"] = pipeline.relative_strain(uncorrected_shift, two_theta)
+
+    # the lattice rotation: the rocking angle without the part that the strain moves it by
+    rocking_axis = pipeline.motor_axis(dset, ROCKING_MOTOR)
+    com_rocking = maps["com"][..., rocking_axis]
+    slope = pipeline.measured_slope(com_rocking, shift, mask)
+    pipeline.log(
+        f"measured slope of {ROCKING_MOTOR} against 2theta: {slope:.3f} "
+        f"(0.5 for pure strain, used for the correction: {ROCKING_PER_TWO_THETA})"
+    )
+    maps["lattice_rotation"] = pipeline.strain_free_rocking_angle(
+        com_rocking, shift, mask, ROCKING_PER_TWO_THETA
+    )
+    maps["strain_correction_parameters"] = dict(
+        two_theta=two_theta,
+        gradient=correction["gradient"],
+        rocking_per_two_theta=ROCKING_PER_TWO_THETA,
+        measured_slope=slope,
+    )
+
+    # the rgb mosaicity map from the lattice rotation and the other sample rotation
+    mosa = maps["com"][..., mosa_axes].copy()
+    mosa[..., mosa_axes.index(rocking_axis)] = maps["lattice_rotation"]
+    rgb, colorkey, colorgrid = pipeline.mosa_rgb(mosa, mask)
     maps["mosa_rgb"] = rgb
     maps["mosa_colorkey"] = colorkey
     maps["mosa_colorgrid"] = colorgrid
@@ -104,22 +165,12 @@ for scan_id in SCAN_IDS:
         dict(image=maps["intensity"], title="summed intensity", cmap="magma", label="counts"),
         dict(image=rgb, title=f"mosaicity ({motors[0]}, {motors[1]})", colorkey=colorkey),
         dict(
-            image=pipeline.masked(maps["com"][..., strain_axis], mask),
+            image=pipeline.masked(corrected, mask),
             title=f"centre of mass {pipeline.motor_label(dset, strain_axis)}",
             cmap="jet",
         ),
+        dict(image=maps["relative_strain"], title="relative strain", cmap="RdBu_r", symmetric=True),
     ]
-
-    # relative strain from the centre of mass of the 2theta motor
-    if TWO_THETA is not None:
-        maps["relative_strain"] = pipeline.relative_strain(
-            maps["com"][..., strain_axis], mask, TWO_THETA, STRAIN_MOTOR_SCALE
-        )
-        panels.append(
-            dict(image=maps["relative_strain"], title="relative strain", cmap="RdBu_r", symmetric=True)
-        )
-    else:
-        pipeline.log("TWO_THETA is not set, skipping the relative strain map")
 
     # save the cleaned data (.dar5), the maps (.h5) and an overview figure (.png)
     pipeline.save(dset, maps, PARAMETERS, OUT_DIR, name, OVERWRITE)

@@ -68,18 +68,53 @@ or h5 paths), this also sets the order of the motor dimensions.
 For the strain scans the scattering angle is `obrx`, the 2theta of the objective
 (`STRAIN_MOTOR = "obrx"`). With `STRAIN_MOTOR = "auto"` the scanned motor that is not on the
 sample stage is used instead. Set `STRAIN_MOTOR_SCALE` if one unit of the motor is not one
-degree of 2theta. The relative strain map needs the nominal scattering angle of the
-reflection, `TWO_THETA`, in degrees.
+degree of 2theta.
 
 `DetX`, `DetY` and `DetZ` are the positions of the 3DXRD detector, not of the detector that
 the scan was collected with.
+
+## Strain
+
+`strain.py` and `strain_mosa.py` compute the strain from the shift of the scattering angle
+(the centre of mass of `obrx`), using Braggs law at a fixed wavelength:
+
+    delta 2theta = -2 * strain * tan(theta)
+
+The Bragg angle theta is computed from the material and the reflection, set as `UNIT_CELL`
+and `HKL` at the top of the script, and the x-ray energy stored in the scan file (`ENERGY`
+overrides it). The log prints the values that are used:
+
+```
+reflection (1, 1, 0): d = 2.02692 A, energy = 41.9923 keV, theta = 4.1767 deg, 2theta = 8.3535 deg
+```
+
+The strain is relative: the shift in 2theta is taken from the median over the sample.
+
+**Gradient over the detector.** A linear ramp along the rows and columns of the `obrx` map is
+removed before the strain is computed. `CORRECT_GRADIENT` takes `True` (fit the ramp over the
+pixels that hold signal and remove it), `False` (leave it in) or fixed values
+`(per row, per column)`. A fitted ramp also removes a real strain gradient over the field of
+view. To keep that, fit the ramp on a reference scan (e.g an undeformed crystal), read the
+values from the log and enter them as fixed values for the other scans.
+
+**Coupling between theta and 2theta.** A strain moves the Bragg angle by
+`delta theta = -strain * tan(theta)`, half of what it moves 2theta. The centre of mass of the
+rocking angle (`ROCKING_MOTOR = "samRx"`) therefore holds the lattice rotation plus half of the
+shift in 2theta. That half is subtracted to give the `lattice_rotation` map, which is also what
+the rgb mosaicity map of `strain_mosa.py` is built from.
+
+`ROCKING_PER_TWO_THETA = 0.5` is the factor from Braggs law. Use `-0.5` if `samRx` and `obrx`
+turn in opposite directions, and `0` to switch the correction off. As a check the log prints
+the slope that is measured between the two maps, it is 0.5 (or -0.5) when the variations over
+the sample are all strain and 0 when they are all lattice rotation.
 
 ## Background
 
 `BACKGROUND` selects how the background is removed:
 
-- `dark`: the mean and standard deviation of the dark frames in the `dark_before` and
-  `dark_after` files of the scan.
+- `dark`: the mean and standard deviation of the dark frames. The darks of the data folder
+  `<dataset>` are all the h5 files in the folders `<dataset>_darks_before` and
+  `<dataset>_darks_after` next to it.
 - `estimate`: estimated from the scan itself (`darling.properties.estimate_white_noise`),
   this needs the diffraction signal to be sparse.
 - `auto` (default): `dark` when dark files exist, else `estimate`.
@@ -102,12 +137,14 @@ For each scan three files are written, named `<sample>_<scan id>`:
   - `peaks/<feature>`: features of the `k` strongest peaks, see `darling.properties.peaks`
   - `fit`: Gaussian fit parameters, named in the `fit_parameters` attribute
   - `mosa_rgb`, `mosa_colorkey`: the rgb mosaicity map and its colour key (mosa scans)
-  - `relative_strain`: relative strain map (strain scans, needs `TWO_THETA`)
+  - `relative_strain`: relative strain map (strain scans), and
+    `relative_strain_uncorrected` without the gradient correction
+  - `delta_two_theta`, `com_strain_motor_corrected`: the shift in 2theta and the corrected
+    centre of mass map of the strain motor (strain scans)
+  - `lattice_rotation`: the rocking angle without the part that the strain moves it by
+    (strain scans)
   - `motors`, and the scan parameters and the script parameters as attributes
 - `.png`: an overview figure of the main maps.
-
-The relative strain is `-(delta 2theta / 2) / tan(theta)`, where `delta 2theta` is the shift of
-the centre of mass of `obrx` from the median over the sample.
 
 ## Gaussian fits
 

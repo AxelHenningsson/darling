@@ -134,6 +134,46 @@ class TestAPSReaders(unittest.TestCase):
         np.testing.assert_allclose(dark, 3.0)
         self.assertEqual(reader.dark("12", roi=(1, 4, 2, 7)).shape, (3, 5))
 
+    def test_dark_folders(self):
+        # the darks are h5 files in <dataset>_darks_before and <dataset>_darks_after
+        root = tempfile.mkdtemp()
+        try:
+            folder = os.path.join(root, "sample")
+            os.makedirs(folder)
+            _write_scan(
+                os.path.join(folder, "sample_000012.h5"),
+                self.rocking,
+                {"samRx": self.theta},
+                theta=self.theta,
+            )
+            reader = darling.io.reader.APSRockingScan(folder)
+            self.assertEqual(reader.config.get_dark_files("12"), [])
+            with self.assertRaises(FileNotFoundError):
+                reader.dark("12")
+
+            for when, darks in (("before", self.dark_before), ("after", self.dark_after)):
+                dark_folder = os.path.join(root, f"sample_darks_{when}")
+                os.makedirs(dark_folder)
+                _write_scan(
+                    os.path.join(dark_folder, f"sample_darks_{when}_000001.h5"),
+                    darks,
+                    {},
+                    darks=darks,
+                    dark_in_data_dark=when == "before",
+                )
+
+            # a trailing slash on the data folder must not hide the dark folders
+            for path in (folder, folder + os.sep):
+                reader = darling.io.reader.APSRockingScan(path)
+                self.assertEqual(len(reader.config.get_dark_folders()), 2)
+                self.assertEqual(len(reader.config.get_dark_files("12")), 2)
+                mean, std = reader.dark("12", return_std=True)
+                np.testing.assert_allclose(mean, 3.0)
+                np.testing.assert_allclose(std, 1.0)
+            self.assertEqual(reader.scan_ids(), ["12"])
+        finally:
+            shutil.rmtree(root)
+
     def test_fetch(self):
         reader = darling.io.reader.APSRockingScan(self.directory)
         with self.assertRaises(ValueError):
