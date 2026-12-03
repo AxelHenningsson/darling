@@ -9,8 +9,9 @@ for 20-ID. Four samples are written:
 
     rocking/       scan 100          1D,  samRx
     mosa/          scans 100-...     2D,  samRx (fly) and samRz (one file per step)
-    strain/        scans 100-...     2D,  samRx (fly) and obrx (one file per step)
-    strain_mosa/   scans 100-...     3D,  samRx (fly), samRz and obrx (one file per step)
+    strain/        scans strain_tth*       2D,  samRx (fly) and obrx (one file per step,
+                                           named strain_tth00, strain_tth01, ...)
+    strain_mosa/   scans strain_mosa_tth*  3D,  samRx (fly), samRz and obrx (one file per step)
 """
 
 import os
@@ -60,7 +61,7 @@ def write_file(path, data, dark, stepped=None, theta=None):
         f["NDArray/NDArrayTimeStamp"] = 0.5 * np.arange(n, dtype=float)
 
 
-def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng):
+def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng, tth=None):
     """Write a scan as one fly scan file per step of the stepped motors.
 
     Args:
@@ -71,6 +72,8 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng)
         stepped_paths (list of str): h5 paths of the stepped motors.
         stepped_values (list of numpy.ndarray): The positions of each of the stepped motors.
         rng (numpy.random.Generator): Random number generator for the dark frames.
+        tth (int): The index of the stepped motor that is the 2theta. The files are then
+            named <sample>_tth00, <sample>_tth01, ... by the step of this motor.
 
     Returns:
         str: The scan id of the scan.
@@ -92,12 +95,15 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng)
     for index in np.ndindex(*data.shape[3:]):
         stepped = {path: values[i] for path, values, i in zip(stepped_paths, stepped_values, index)}
         frames = np.moveaxis(data[(slice(None), slice(None), slice(None), *index)], -1, 0)
-        write_file(os.path.join(folder, f"{sample}_dark_before_{number - 1:06d}.h5"), dark_frames(), True)
-        write_file(os.path.join(folder, f"{sample}_{number:06d}.h5"), frames, False, stepped, fly)
-        write_file(os.path.join(folder, f"{sample}_dark_after_{number + 1:06d}.h5"), dark_frames(), True)
+        name = sample if tth is None else f"{sample}_tth{index[tth]:02d}"
+        write_file(os.path.join(folder, f"{name}_dark_before_{number - 1:06d}.h5"), dark_frames(), True)
+        write_file(os.path.join(folder, f"{name}_{number:06d}.h5"), frames, False, stepped, fly)
+        write_file(os.path.join(folder, f"{name}_dark_after_{number + 1:06d}.h5"), dark_frames(), True)
         last = number
         number += 3
     scan_id = str(first) if first == last else f"{first}-{last}"
+    if tth is not None:
+        scan_id = f"{sample}_tth*"
     print(f"{folder:<50} scan id {scan_id:<10} data {data.shape}")
     return scan_id
 
@@ -114,7 +120,7 @@ def main(directory):
     # ccmth (the strain axis) and mu at ID03, written as obrx and samRx
     _, data, motors = darling.io.assets.energy_mu_scan()
     data, motors = np.swapaxes(data, 2, 3), np.swapaxes(motors[::-1], 1, 2)
-    write_scan(directory, "strain", data, motors[0, :, 0], [f"{OBJECTIVE}/rx"], [motors[1, 0, :]], rng)
+    write_scan(directory, "strain", data, motors[0, :, 0], [f"{OBJECTIVE}/rx"], [motors[1, 0, :]], rng, tth=0)
 
     # mu, chi and ccmth at ID03, written as samRx, samRz and obrx
     _, data, motors = darling.io.assets.energy_mosa_scan()
@@ -126,6 +132,7 @@ def main(directory):
         [f"{SAMPLE_STAGE}/samRz", f"{OBJECTIVE}/rx"],
         [motors[1, 0, :, 0], motors[2, 0, 0, :]],
         rng,
+        tth=1,
     )
 
 

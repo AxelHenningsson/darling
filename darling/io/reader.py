@@ -310,6 +310,13 @@ class APSScan(Reader):
     e.g a fly scan that is repeated at each step of a second motor, is loaded by giving a range
     of file numbers, "522-540", or a comma separated list of file numbers, "522,525,528".
 
+    Several frames can be collected at each motor position to improve the statistics, either
+    by repeating the scan (give the files of all the repeats as the scan id, e.g "522-526") or
+    by taking several frames at each position within a file. The frames at each position are
+    summed, scan_params["frames_per_position"] holds how many frames went into each sum.
+    Integer data is promoted to at least 32 bits to hold the sum. Note that dark() gives the
+    mean dark of a single frame, to be multiplied by the number of frames per position.
+
     NOTE: The readback of a fly-scanned motor is polled slower than the frame rate and is
     therefore not reliable. The nominal positions in ``exchange/theta`` are used for this motor.
 
@@ -319,6 +326,8 @@ class APSScan(Reader):
         motor_names (:obj:`list` of :obj:`str`): Names of the scanned motors, e.g ["samRx", "samRz"],
             these define the order of the motor dimensions. Defaults to None, in which case the
             scanned motors are found automatically.
+        frames_per_position (:obj:`int`): The number of frames collected at each motor position.
+            Defaults to None, in which case it is found from the motor positions.
 
     Attributes:
         abs_path_to_h5_file (:obj:`str`): Absolute path to the folder holding the scan files.
@@ -329,8 +338,9 @@ class APSScan(Reader):
 
     number_of_motors = None
 
-    def __init__(self, abs_path_to_data, motor_names=None):
+    def __init__(self, abs_path_to_data, motor_names=None, frames_per_position=None):
         self.config = darling.io.metadata.APS20ID(abs_path_to_data)
+        self.config.frames_per_position = frames_per_position
         self.abs_path_to_h5_file = self.config.directory
         self.motor_names = motor_names
         self.scan_params = None
@@ -456,29 +466,33 @@ class APSScan(Reader):
 
         number_of_frames = int(np.sum(self.scan_params["frames_per_file"]))
 
-        # ensure that the data is on a monotonically increasing grid (zigzag scans etc)
+        number_of_positions = int(np.prod(scan_shape))
+        frames_per_position = int(self.scan_params["frames_per_position"])
+
+        # ensure that the data is on a monotonically increasing grid (zigzag scans etc).
+        # destination is the place of each frame in the sorted scan.
         if len(grid) == 0:
             # a motorless series of images, e.g darks
-            frame_indices = np.arange(number_of_frames)
-        elif len(grid) == 1:
+            destination = np.arange(number_of_frames)
+        elif len(grid) == 1 and frames_per_position == 1:
             # the frames of a 1D scan are simply sorted by the motor position
-            frame_indices = np.argsort(self.config.positions[0], kind="stable")
+            destination = np.empty(number_of_frames, dtype=int)
+            destination[np.argsort(self.config.positions[0], kind="stable")] = np.arange(
+                number_of_frames
+            )
         else:
             # each frame is sent to the grid point that is closest to its motor positions.
             steps = [
                 np.argmin(np.abs(p[:, None] - g[None, :]), axis=1)
                 for p, g in zip(self.config.positions, grid)
             ]
-            flat = np.ravel_multi_index(steps, scan_shape)
-            if not np.array_equal(np.sort(flat), np.arange(number_of_frames)):
+            destination = np.ravel_multi_index(steps, scan_shape)
+            counts = np.bincount(destination, minlength=number_of_positions)
+            if not np.all(counts == frames_per_position):
                 raise ValueError(
-                    f"The frames of scan {scan_id} do not fill the {scan_shape} motor grid."
+                    f"The frames of scan {scan_id} do not fill the {scan_shape} motor grid "
+                    f"with {frames_per_position} frame(s) per position."
                 )
-            frame_indices = np.argsort(flat)
-
-        # the place of each frame in the sorted scan
-        destination = np.empty(number_of_frames, dtype=int)
-        destination[frame_indices] = np.arange(number_of_frames)
 
         # the frames are read file by file straight into their place in the data array.
         r1, r2, c1, c2 = roi if roi else (None, None, None, None)
@@ -489,8 +503,20 @@ class APSScan(Reader):
             with h5py.File(h5file, "r") as h5f:
                 block = h5f[self.scan_params["data_name"]][:, r1:r2, c1:c2]
             if data is None:
-                data = np.empty((*block.shape[1:], number_of_frames), block.dtype)
-            data[:, :, destination[first : first + n]] = np.moveaxis(block, 0, -1)
+                shape = (*block.shape[1:], number_of_positions)
+                if frames_per_position == 1:
+                    data = np.empty(shape, block.dtype)
+                else:
+                    # frames at the same position are summed, in a type that holds the sum.
+                    dtype = block.dtype
+                    if dtype.kind in "ui" and dtype.itemsize < 4:
+                        dtype = np.dtype(np.uint32 if dtype.kind == "u" else np.int32)
+                    data = np.zeros(shape, dtype)
+            if frames_per_position == 1:
+                data[:, :, destination[first : first + n]] = np.moveaxis(block, 0, -1)
+            else:
+                for frame, place in zip(block, destination[first : first + n]):
+                    data[:, :, place] += frame
             first += n
         data = data.reshape((*data.shape[:2], *scan_shape))
 

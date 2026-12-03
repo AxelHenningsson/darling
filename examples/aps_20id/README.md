@@ -65,6 +65,27 @@ scanned motors: ['instrument/SMS/E/HR/samRx', 'instrument/SMS/E/HR/samRz']
 If the wrong motors are picked, name them with `MOTORS = ["samRx", "samRz"]` (short names
 or h5 paths), this also sets the order of the motor dimensions.
 
+### Several frames per motor position
+
+To get better statistics several frames can be collected at each motor position. The reader
+sums all the frames that share the same motor positions, the log prints how many:
+
+```
+summed 5 frames at each motor position
+```
+
+Two ways of collecting are understood:
+
+- the scan is repeated: give the files of all the repeats as one scan, `SCAN_IDS = ["522-526"]`
+  (for a mosa or strain scan the range simply covers all the files of all the repeats).
+- a step scan with several frames at each motor position (the bluesky
+  `mpe_step_grid_scan`), in one file or in several. All motors are then stepped and are
+  followed by their readbacks, there is no fly motor.
+
+`FRAMES_PER_POSITION = None` finds the number of frames from the motor positions. Set it to
+the number if that fails. The dark background is scaled to the number of summed frames, and
+16 bit data is stored as 32 bit to hold the sum.
+
 For the strain scans the scattering angle is `obrx`, the 2theta of the objective
 (`STRAIN_MOTOR = "obrx"`). With `STRAIN_MOTOR = "auto"` the scanned motor that is not on the
 sample stage is used instead. Set `STRAIN_MOTOR_SCALE` if one unit of the motor is not one
@@ -88,7 +109,26 @@ overrides it). The log prints the values that are used:
 reflection (1, 1, 0): d = 2.02692 A, energy = 41.9923 keV, theta = 4.1767 deg, 2theta = 8.3535 deg
 ```
 
-The strain is relative: the shift in 2theta is taken from the median over the sample.
+The strain is relative: the shift in 2theta is taken from the centre of the scanned 2theta
+range (`STRAIN_REFERENCE = "centre"`), so zero strain is the centre of the scan. Use
+`"median"` for the median over the sample, or give a position of `obrx`. The strain map and
+the centre of mass map of `obrx` are drawn in red and blue around this centre.
+
+**Files.** Each step of 2theta is its own h5 file, named `<dataset>_tth00`, `<dataset>_tth01`
+and so on, with a dark file before and after it:
+
+```
+SAMPLE_tth00_dark_before_000599.h5
+SAMPLE_tth00_000600.h5
+SAMPLE_tth00_dark_after_000601.h5
+SAMPLE_tth01_dark_before_000602.h5
+...
+```
+
+`SCAN_IDS = ["SAMPLE_tth*"]` takes the files of all the steps as one scan, the dark files are
+found by their numbers. The 2theta of each file is read from `instrument/DMS/Zonda/rx`
+(`obrx`). If each step is written to its own folder, `DATA_DIR` can be a pattern that matches
+all of the folders, `".../gh2/SAMPLE_tth*"`, with `SCAN_IDS = ["all"]`.
 
 **Gradient over the detector.** A linear ramp along the rows and columns of the `obrx` map is
 removed before the strain is computed. `CORRECT_GRADIENT` takes `True` (fit the ramp over the

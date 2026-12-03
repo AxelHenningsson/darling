@@ -21,13 +21,17 @@ import pipeline
 # Parameters
 # =============================================================================================
 
-# folder that holds the scan files of one sample
+# folder that holds the scan files. Each step of 2theta is its own h5 file, named
+# <dataset>_tth00, <dataset>_tth01, ... with a dark file before and after it. If these are
+# written to one folder each, give a pattern that matches all of the folders:
+# DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE_tth*"
 DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE"
 
-# the scans to process, one after the other. A scan that is spread over
-# several files is given as the range of its file numbers, "530-560" (dark files in the range
-# are skipped), or as a list of file numbers, "530,533,536".
-SCAN_IDS = ["700-900"]
+# the scans to process, one after the other. A scan is given by the names of its files,
+# "SAMPLE_tth*" takes the mosa scans of all the 2theta steps (dark files are skipped) and "all"
+# takes all the scan files in DATA_DIR. A range of file numbers, "600-680", or a list of
+# file numbers, "600,603,606", also works.
+SCAN_IDS = ["SAMPLE_tth*"]
 
 # folder to write the results to
 OUT_DIR = "/home/s20a/cretton_dec26/analysis/strain_mosa"
@@ -35,6 +39,11 @@ OUT_DIR = "/home/s20a/cretton_dec26/analysis/strain_mosa"
 # the scanned motor(s) in the order of the motor dimensions, e.g ["samRx", "samRz", "obrx"].
 # None finds them from the data.
 MOTORS = None
+
+# number of frames collected at each motor position, these are summed. Either repeat the scan
+# and give all the repeats in SCAN_IDS (e.g "522-526"), or take several frames per position
+# within a file. None finds the number from the motor positions.
+FRAMES_PER_POSITION = None
 
 # the scanned motor that measures the scattering angle, obrx is the 2theta of the objective.
 # With "auto" this is the scanned motor that is not a motor of the sample stage.
@@ -60,6 +69,10 @@ ENERGY = None
 #                   and along the columns), e.g the values fitted on a reference scan
 # NOTE: a fitted gradient also removes a real strain gradient over the field of view.
 CORRECT_GRADIENT = True
+
+# the 2theta that is taken as zero strain: "centre" for the centre of the scanned 2theta
+# range, "median" for the median over the sample, or a position of the 2theta motor.
+STRAIN_REFERENCE = "centre"
 
 # The centre of mass of the rocking angle (theta) holds both the lattice rotation and the
 # strain. From Braggs law a strain moves theta by half of what it moves 2theta, this part is
@@ -107,7 +120,7 @@ for scan_id in SCAN_IDS:
     pipeline.check_output(OUT_DIR, name, OVERWRITE)
 
     # load, clean and analyse
-    dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, ndim=3)
+    dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 3, FRAMES_PER_POSITION)
     background_mean, background_sigma = pipeline.remove_background(dset, BACKGROUND, SNR, ROI)
     maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY)
     maps["background_mean"] = background_mean
@@ -128,8 +141,12 @@ for scan_id in SCAN_IDS:
     pipeline.log(f"gradient per row and per column: {correction['gradient']}")
 
     # strain from the shift in 2theta: delta 2theta = -2 * strain * tan(theta)
-    shift = pipeline.delta_two_theta(corrected, mask, STRAIN_MOTOR_SCALE)
-    uncorrected_shift = pipeline.delta_two_theta(maps["com"][..., strain_axis], mask, STRAIN_MOTOR_SCALE)
+    reference = pipeline.strain_reference(dset, strain_axis, STRAIN_REFERENCE)
+    pipeline.log(f"zero strain at {STRAIN_MOTOR} = {reference} ({STRAIN_REFERENCE})")
+    shift = pipeline.delta_two_theta(corrected, mask, STRAIN_MOTOR_SCALE, reference)
+    uncorrected_shift = pipeline.delta_two_theta(
+        maps["com"][..., strain_axis], mask, STRAIN_MOTOR_SCALE, reference
+    )
     maps["delta_two_theta"] = shift
     maps["relative_strain"] = pipeline.relative_strain(shift, two_theta)
     maps["relative_strain_uncorrected"] = pipeline.relative_strain(uncorrected_shift, two_theta)
@@ -167,7 +184,10 @@ for scan_id in SCAN_IDS:
         dict(
             image=pipeline.masked(corrected, mask),
             title=f"centre of mass {pipeline.motor_label(dset, strain_axis)}",
-            cmap="jet",
+            # red and blue around the centre of the scanned 2theta range
+            cmap="RdBu_r",
+            symmetric=True,
+            centre=pipeline.scan_centre(dset, strain_axis),
         ),
         dict(image=maps["relative_strain"], title="relative strain", cmap="RdBu_r", symmetric=True),
     ]

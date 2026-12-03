@@ -32,7 +32,7 @@ def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
-def load(data_dir, scan_id, motors, roi, ndim):
+def load(data_dir, scan_id, motors, roi, ndim, frames_per_position=None):
     """Load a scan into a darling data set.
 
     Args:
@@ -41,12 +41,16 @@ def load(data_dir, scan_id, motors, roi, ndim):
         motors (:obj:`list` of :obj:`str`): The scanned motors, or None to find them.
         roi (:obj:`tuple` of :obj:`int`): row_min, row_max, column_min, column_max or None.
         ndim (:obj:`int`): The expected number of scanned motors, 1, 2 or 3. None accepts any.
+        frames_per_position (:obj:`int`): The number of frames collected at each motor
+            position, these are summed. None finds it from the motor positions.
 
     Returns:
         :obj:`darling.DataSet`: The data set, with data of shape=(rows, columns, *scan_shape)
             and motors of shape=(ndim, *scan_shape).
     """
-    reader = darling.io.reader.APSScan(data_dir, motor_names=motors)
+    reader = darling.io.reader.APSScan(
+        data_dir, motor_names=motors, frames_per_position=frames_per_position
+    )
     dset = darling.DataSet(reader, scan_id=scan_id, roi=roi, verbose=False)
     found = len(dset.scan_params["motor_names"])
     if ndim is not None and found != ndim:
@@ -56,6 +60,9 @@ def load(data_dir, scan_id, motors, roi, ndim):
         )
     log(f"loaded {dset.scan_params['scan_command']}")
     log(f"scanned motors: {dset.scan_params['motor_names']}")
+    repeats = dset.scan_params["frames_per_position"]
+    if repeats > 1:
+        log(f"summed {repeats} frames at each motor position")
     for motor, followers in dset.scan_params.get("coupled_motors", {}).items():
         log(f"moving together with {motor}: {followers}")
     log(f"data shape {dset.data.shape}, {dset.data.dtype}, {dset.data.nbytes / 1e9:.2f} GB")
@@ -87,6 +94,9 @@ def remove_background(dset, mode, snr, roi):
     elif mode == "dark":
         dark_files = reader.config.get_dark_files(scan_id)
         mean, sigma = reader.dark(scan_id, roi=roi, return_std=True)
+        # the data is the sum of several frames per motor position, so is its background.
+        repeats = dset.scan_params.get("frames_per_position", 1)
+        mean, sigma = mean * repeats, sigma * np.sqrt(repeats)
         log(f"background: mean of the dark frames in {len(dark_files)} dark file(s)")
         names = [os.path.basename(f) for f in dark_files]
         log(f"background: darks from {', '.join(names[:4])}{' ...' if len(names) > 4 else ''}")
@@ -211,19 +221,48 @@ def mosa_rgb(com_2d, mask):
     return darling.transforms.rgb(masked(com_2d, mask), norm="dynamic")
 
 
-def delta_two_theta(com_strain_motor, mask, scale=1.0):
-    """The shift of the scattering angle from the median over the sample, in degrees.
+def scan_centre(dset, axis):
+    """The centre of the range that a motor was scanned over."""
+    values = dset.motors[axis]
+    return 0.5 * (float(values.min()) + float(values.max()))
+
+
+def strain_reference(dset, axis, reference="centre"):
+    """The position of the 2theta motor that is taken as zero strain.
+
+    Args:
+        dset (:obj:`darling.DataSet`): The data set.
+        axis (:obj:`int`): The motor dimension of the 2theta motor.
+        reference: "centre" for the centre of the scanned 2theta range, "median" for the
+            median over the sample, or a position of the motor.
+
+    Returns:
+        :obj:`float`: The reference position, or None for the median over the sample.
+    """
+    if reference == "median":
+        return None
+    if reference in ("centre", "center"):
+        return scan_centre(dset, axis)
+    return float(reference)
+
+
+def delta_two_theta(com_strain_motor, mask, scale=1.0, reference=None):
+    """The shift of the scattering angle from a reference position, in degrees.
 
     Args:
         com_strain_motor (:obj:`numpy.ndarray`): Centre of mass map of the motor, shape=(rows, columns).
         mask (:obj:`numpy.ndarray`): Pixels that hold signal, shape=(rows, columns).
         scale (:obj:`float`): Degrees of 2theta per unit of the motor.
+        reference (:obj:`float`): The position of the motor that is zero strain, e.g the centre
+            of the scan. Defaults to None, in which case the median over the sample is used.
 
     Returns:
         :obj:`numpy.ndarray`: The shift of 2theta of shape=(rows, columns), nan outside the mask.
     """
-    shift = masked(com_strain_motor, mask) * scale
-    return shift - np.nanmedian(shift)
+    shift = masked(com_strain_motor, mask)
+    if reference is None:
+        reference = np.nanmedian(shift)
+    return (shift - reference) * scale
 
 
 def relative_strain(delta_two_theta, two_theta):
@@ -431,9 +470,18 @@ def motor_axis(dset, motor):
 
 
 def output_name(data_dir, scan_id):
-    """The base name of the result files of a scan, <sample>_<scan id>."""
+    """The base name of the result files of a scan, <sample>_<scan id> or the file name pattern."""
     sample = os.path.basename(os.path.normpath(data_dir))
-    return f"{sample}_{str(scan_id).replace(',', '_').replace(' ', '')}"
+    scan = str(scan_id).replace(",", "_").replace(" ", "")
+    if any(c.isalpha() for c in scan) and scan != "all":
+        # the scan is given by the names of its files, which already hold the sample name
+        name = scan
+    else:
+        name = f"{sample}_{scan}"
+    # patterns for the folder or file names are reduced to the part that is spelled out
+    for character in "*?[]":
+        name = name.replace(character, "")
+    return name.strip("_")
 
 
 def check_output(out_dir, name, overwrite):
@@ -490,8 +538,9 @@ def figure(panels, path, suptitle=None):
 
     Args:
         panels (:obj:`list` of :obj:`dict`): One dict per panel with the keys "image" and
-            "title" and optionally "cmap", "label" (of the colour bar) and "colorkey"
-            (rgb colour key to inset, for rgb images).
+            "title" and optionally "cmap", "label" (of the colour bar), "symmetric" (colour
+            scale centred on zero, or on the value of "centre") and "colorkey" (rgb colour
+            key to inset, for rgb images).
         path (:obj:`str`): The png file to write.
         suptitle (:obj:`str`): Title of the figure.
     """
@@ -512,8 +561,10 @@ def figure(panels, path, suptitle=None):
             else:
                 vmin, vmax = None, None
             if panel.get("symmetric") and finite.size:
-                vmax = max(abs(vmin), abs(vmax))
-                vmin = -vmax
+                # a diverging colour scale that is centred on zero, or on the given value
+                centre = panel.get("centre", 0.0)
+                half = max(abs(vmin - centre), abs(vmax - centre))
+                vmin, vmax = centre - half, centre + half
             im = ax.imshow(
                 image,
                 cmap=panel.get("cmap", "viridis"),

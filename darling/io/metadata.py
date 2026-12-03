@@ -10,6 +10,8 @@ where each scan is written to its own h5 file (EPICS areaDetector, DXchange styl
 scan command is stored.
 """
 
+import fnmatch
+import glob
 import os
 import re
 
@@ -386,12 +388,24 @@ class APS20ID(object):
     separated list of file numbers, "522,525,528". The frames of all the files are then treated
     as one scan.
 
+    Several frames can be collected at each motor position, either by repeating the scan (give
+    the files of all the repeats as the scan id) or by taking several frames per position
+    within a file. Frames at the same motor positions are found from the motor positions,
+    scan_params["frames_per_position"] holds how many there are per position.
+
+    The files of a scan can also carry different names and live in different folders, e.g a
+    strain scan with one file per step of 2theta, named ``<dataset>_tth00``, ``<dataset>_tth01``
+    and so on. The scan id is then a pattern for the file names, "<dataset>_tth*", or "all"
+    for all the scan files, and the data path a pattern for the folders when there are several.
+
     Args:
         abs_path_to_data (:obj:`str`): Absolute path to the folder holding the scan files, or to
-            one of the scan files in that folder.
+            one of the scan files in that folder. A pattern that matches several folders, e.g
+            "/data/sample_tth*", or a list of folders may also be given.
 
     Attributes:
-        directory (:obj:`str`): Absolute path to the folder holding the scan files.
+        directory (:obj:`str`): Absolute path to the (first) folder holding the scan files.
+        directories (:obj:`list` of :obj:`str`): All the folders holding the scan files.
         motor_map (:obj:`dict`): Mapping from short motor names to their h5 paths.
         sensor_names (:obj:`dict`): Mapping from short sensor names to their h5 paths.
         motor_groups (:obj:`list` of :obj:`str`): The h5 groups that are searched for scanned
@@ -399,6 +413,8 @@ class APS20ID(object):
         ignored_motors (:obj:`list` of :obj:`str`): Datasets with a path that contains any of
             these are never taken as scanned motors.
         motor_tolerance (:obj:`float`): A motor that moves less than this over a scan is static.
+        frames_per_position (:obj:`int`): The number of frames that are collected at each motor
+            position. Defaults to None, in which case it is found from the motor positions.
         positions (:obj:`list` of :obj:`numpy.ndarray`): The per-frame positions of the scanned
             motors of the most recently parsed scan.
         grid (:obj:`list` of :obj:`numpy.ndarray`): The unique positions visited by each of the
@@ -412,10 +428,19 @@ class APS20ID(object):
     _file_pattern = re.compile(r"^(?P<stem>.+?)_(?P<number>\d+)(?P<ext>(\.\w+)?\.h5)$")
 
     def __init__(self, abs_path_to_data):
-        if os.path.isdir(abs_path_to_data):
-            self.directory = abs_path_to_data
-        else:
-            self.directory = os.path.dirname(abs_path_to_data)
+        paths = (
+            [abs_path_to_data] if isinstance(abs_path_to_data, str) else abs_path_to_data
+        )
+        self.directories = []
+        for path in paths:
+            matches = sorted(glob.glob(path)) if glob.has_magic(path) else [path]
+            for match in matches:
+                folder = match if os.path.isdir(match) else os.path.dirname(match)
+                if folder not in self.directories:
+                    self.directories.append(folder)
+        if len(self.directories) == 0:
+            raise FileNotFoundError(f"No data folder found at {abs_path_to_data}")
+        self.directory = self.directories[0]
 
         # These are the expected h5 mappings between short motor names and the
         # corresponding motor values storage location in the h5 file.
@@ -475,6 +500,9 @@ class APS20ID(object):
         # motors with positions that are correlated above this move together.
         self.coupling_tolerance = 0.99
 
+        # the number of frames that are collected at each motor position, None finds it.
+        self.frames_per_position = None
+
         self.positions = None
         self.grid = None
 
@@ -490,16 +518,18 @@ class APS20ID(object):
         return self.motor_map.get(motor, motor)
 
     def _files(self):
-        """All numbered h5 files in the data folder as (number, is_dark, filename) tuples."""
+        """All numbered h5 files in the data folder(s) as (number, is_dark, path) tuples."""
         files = []
-        for filename in sorted(os.listdir(self.directory)):
-            match = self._file_pattern.match(filename)
-            if match is not None:
-                is_dark = "_dark_" in match.group("stem") or match.group(
-                    "stem"
-                ).endswith("_dark")
-                files.append((int(match.group("number")), is_dark, filename))
-        return files
+        for directory in self.directories:
+            for filename in os.listdir(directory):
+                match = self._file_pattern.match(filename)
+                if match is not None:
+                    stem = match.group("stem")
+                    is_dark = "_dark_" in stem or stem.endswith("_dark")
+                    files.append(
+                        (int(match.group("number")), is_dark, os.path.join(directory, filename))
+                    )
+        return sorted(files)
 
     def scan_ids(self):
         """The scan ids (file numbers) of all non-dark scan files in the data folder.
@@ -508,6 +538,15 @@ class APS20ID(object):
             :obj:`list` of :obj:`str`: The scan ids in increasing order.
         """
         return [str(number) for number, is_dark, _ in self._files() if not is_dark]
+
+    def _find_file(self, name):
+        """The absolute path of a file given by its path or by its name in a data folder."""
+        if os.path.isfile(name):
+            return name
+        for directory in self.directories:
+            if os.path.isfile(os.path.join(directory, name)):
+                return os.path.join(directory, name)
+        return None
 
     def get_file(self, scan_id):
         """Find the absolute path of the h5 file that holds a scan.
@@ -520,61 +559,78 @@ class APS20ID(object):
             :obj:`str`: Absolute path to the h5 file.
         """
         scan_id = str(scan_id)
-        if os.path.isfile(scan_id):
-            return scan_id
-        if os.path.isfile(os.path.join(self.directory, scan_id)):
-            return os.path.join(self.directory, scan_id)
+        if self._find_file(scan_id) is not None:
+            return self._find_file(scan_id)
         if not scan_id.isdigit():
             raise ValueError(
                 f"scan_id must be a scan number or a file name, but got {scan_id}"
             )
         matches = [
-            filename
-            for number, is_dark, filename in self._files()
-            if number == int(scan_id)
+            path for number, is_dark, path in self._files() if number == int(scan_id)
         ]
         if len(matches) == 0:
             raise FileNotFoundError(
-                f"No h5 file with scan number {scan_id} found in {self.directory}"
+                f"No h5 file with scan number {scan_id} found in {self.directories}"
             )
         if len(matches) > 1:
             raise ValueError(
-                f"Several h5 files with scan number {scan_id} found in {self.directory}: {matches}"
+                f"Several h5 files with scan number {scan_id} found: {matches}"
             )
-        return os.path.join(self.directory, matches[0])
+        return matches[0]
 
     def get_files(self, scan_id):
         """Find the absolute paths of all the h5 files that make up a scan.
 
         Args:
-            scan_id (:obj:`str`): A single scan number or file name, see get_file(), or a range
-                of scan numbers, e.g "522-540", or a comma separated list of scan numbers, e.g
-                "522,525,528". A range selects all the non-dark scan files with a number in the
-                (inclusive) range.
+            scan_id (:obj:`str`): One of
+
+                - a single scan number or file name, see get_file().
+                - a range of scan numbers, e.g "522-540". This selects all the non-dark scan
+                  files with a number in the (inclusive) range.
+                - a comma separated list of scan numbers, e.g "522,525,528".
+                - a pattern for the names of the scan files, e.g "sample_tth*" for the files
+                  sample_tth00_000522.h5, sample_tth01_000525.h5 and so on. The pattern is
+                  matched against the file name without its number and ending.
+                - "all" for all the non-dark scan files in the data folder(s).
 
         Returns:
             :obj:`list` of :obj:`str`: Absolute paths to the h5 files, ordered by scan number.
         """
         scan_id = str(scan_id).strip()
-        if os.path.isfile(scan_id) or os.path.isfile(
-            os.path.join(self.directory, scan_id)
-        ):
+        if self._find_file(scan_id) is not None:
+            return [self._find_file(scan_id)]
+        if scan_id.isdigit():
             return [self.get_file(scan_id)]
         if re.fullmatch(r"\d+\s*-\s*\d+", scan_id):
             first, last = [int(number) for number in scan_id.split("-")]
             files = [
-                os.path.join(self.directory, filename)
-                for number, is_dark, filename in self._files()
+                path
+                for number, is_dark, path in self._files()
                 if first <= number <= last and not is_dark
             ]
             if len(files) == 0:
                 raise FileNotFoundError(
-                    f"No scan files with numbers in the range {scan_id} found in {self.directory}"
+                    f"No scan files with numbers in the range {scan_id} found in "
+                    f"{self.directories}"
                 )
             return files
-        if "," in scan_id:
+        if re.fullmatch(r"[\d\s,]+", scan_id):
             return [self.get_file(number.strip()) for number in scan_id.split(",")]
-        return [self.get_file(scan_id)]
+
+        pattern = "*" if scan_id == "all" else scan_id
+        files = [
+            path
+            for number, is_dark, path in self._files()
+            if not is_dark
+            and fnmatch.fnmatch(
+                self._file_pattern.match(os.path.basename(path)).group("stem"), pattern
+            )
+        ]
+        if len(files) == 0:
+            raise FileNotFoundError(
+                f"No scan files with a name matching {scan_id} found in {self.directories}"
+            )
+        return files
 
     def get_dark_files(self, scan_id):
         """Find the dark files that were collected directly before and after a scan.
@@ -604,11 +660,12 @@ class APS20ID(object):
             if self._file_pattern.match(os.path.basename(f))
         ]
         dark_files = []
-        for n, is_dark, filename in self._files():
+        for n, is_dark, path in self._files():
+            filename = os.path.basename(path)
             before = "dark_before" in filename and (n + 1) in numbers
             after = "dark_after" in filename and (n - 1) in numbers
             if is_dark and (before or after):
-                dark_files.append(os.path.join(self.directory, filename))
+                dark_files.append(path)
         return dark_files
 
     def __call__(self, scan_id, motor_names=None):
@@ -629,7 +686,7 @@ class APS20ID(object):
                 scan_params["invariant_motors"], scan_params["coupled_motors"],
                 scan_params["fly_motor"],
                 scan_params["h5file"], scan_params["h5files"],
-                scan_params["frames_per_file"]
+                scan_params["frames_per_file"], scan_params["frames_per_position"]
             :obj:`dict`: sensors, dictionary of per-frame monitor values.
         """
         h5files = self.get_files(scan_id)
@@ -701,7 +758,9 @@ class APS20ID(object):
         scan_params["frames_per_file"] = frames_per_file
 
         try:
-            grid = self._get_grid(positions, scan_params["integrated_motors"])
+            grid = self._get_grid(
+                positions, scan_params["integrated_motors"], self.frames_per_position
+            )
         except ValueError as error:
             ranges = {name: float(np.ptp(readbacks[name])) for name in moving}
             raise ValueError(
@@ -713,6 +772,9 @@ class APS20ID(object):
             scan_params["scan_shape"] = np.array([number_of_frames], dtype=int)
         else:
             scan_params["scan_shape"] = np.array([len(g) for g in grid], dtype=int)
+        scan_params["frames_per_position"] = number_of_frames // int(
+            np.prod(scan_params["scan_shape"])
+        )
         scan_params["scan_command"] = self._get_scan_command(moving, grid)
 
         self.positions = positions
@@ -842,21 +904,22 @@ class APS20ID(object):
         ]
         return moving[int(np.argmax(correlation))]
 
-    def _get_grid(self, positions, integrated_motors):
+    def _get_grid(self, positions, integrated_motors, frames_per_position=None):
         """The unique positions visited by each scanned motor.
 
         The nominal positions of the fly-scanned motor are exact, so these are simply the
         unique values. The remaining (stepped) motors are given by noisy readbacks, these are
         grouped into the steps of the scan.
 
+        Several frames can be collected at each position. With frames_per_position=None this
+        is found from the positions: repeated nominal positions of the fly-scanned motor, and
+        readbacks of a stepped motor that fall in equally sized, well separated groups.
+
         Returns:
             :obj:`list` of :obj:`numpy.ndarray`: The sorted unique positions of each motor.
         """
         if len(positions) == 0:
             return []
-        if len(positions) == 1:
-            # a 1D scan visits a new position at every frame.
-            return [np.sort(positions[0])]
 
         number_of_frames = len(positions[0])
         grid = [None] * len(positions)
@@ -867,19 +930,53 @@ class APS20ID(object):
                 known *= len(grid[i])
         missing = [i for i in range(len(positions)) if grid[i] is None]
         for i in missing:
-            if len(missing) == 1 and number_of_frames % known == 0:
-                number_of_steps = number_of_frames // known
+            if len(missing) > 1 or number_of_frames % known != 0:
+                grid[i] = self._get_steps(positions[i])
+            elif frames_per_position is not None:
+                grid[i] = self._cluster(
+                    positions[i], number_of_frames // (known * frames_per_position)
+                )
             else:
-                number_of_steps = None
-            grid[i] = self._cluster(positions[i], number_of_steps)
+                grid[i] = self._get_steps(positions[i], number_of_frames // known)
 
-        if np.prod([len(g) for g in grid]) != number_of_frames:
+        number_of_positions = int(np.prod([len(g) for g in grid]))
+        expected = frames_per_position
+        if expected is None:
+            expected = max(number_of_frames // number_of_positions, 1)
+        if number_of_positions * expected != number_of_frames:
             raise ValueError(
-                f"The scanned motors visit {[len(g) for g in grid]} positions which does not "
-                f"match the {number_of_frames} frames of the scan. Use the motor_names "
-                f"argument to select the scanned motors."
+                f"The scanned motors visit {[len(g) for g in grid]} positions"
+                f"{'' if frames_per_position is None else f' with {expected} frames each'}"
+                f" which does not match the {number_of_frames} frames of the scan. Use the "
+                f"motor_names argument to select the scanned motors."
             )
         return grid
+
+    def _get_steps(self, values, max_number_of_steps=None):
+        """The steps of a stepped motor that may have several frames at each step.
+
+        In a step scan every position of a motor is visited by the same number of frames
+        (the frames per position times the positions of the other motors). The readbacks are
+        therefore split at the gaps that are large compared to the largest gap, when this
+        gives equally sized groups these are the steps of the motor. Otherwise the readbacks
+        are grouped by _cluster(), into max_number_of_steps steps when this is given.
+        """
+        order = np.sort(values)
+        gaps = np.diff(order)
+        if len(gaps) > 0 and gaps.max() > 0:
+            split = np.flatnonzero(gaps > 0.3 * gaps.max()) + 1
+            sizes = np.diff(np.concatenate([[0], split, [len(order)]]))
+            equal = len(sizes) > 1 and np.all(sizes == sizes[0])
+            if max_number_of_steps is not None:
+                repeats = len(order) // max_number_of_steps
+                equal = (
+                    equal
+                    and len(sizes) < max_number_of_steps
+                    and sizes[0] % repeats == 0
+                )
+            if equal:
+                return np.array([np.mean(group) for group in np.split(order, split)])
+        return self._cluster(values, max_number_of_steps)
 
     def _cluster(self, values, number_of_steps=None):
         """Group noisy readbacks of a stepped motor into the steps of the scan.

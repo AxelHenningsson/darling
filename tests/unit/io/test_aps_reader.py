@@ -310,6 +310,199 @@ class TestAPSReaders(unittest.TestCase):
         self.assertEqual(data.shape, (self.rows, self.cols, o, m, n))
         np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1, 2), (3, 4, 2)))
 
+    def test_repeated_rocking_scans(self):
+        # the rocking scan is repeated three times, the frames at each position are summed
+        m, repeats = 12, 3
+        images = self._images(m * repeats).reshape(repeats, m, self.rows, self.cols)
+        images[0, 0] = np.iinfo(np.uint16).max
+        images[1, 0] = np.iinfo(np.uint16).max
+        for k in range(repeats):
+            _write_scan(
+                self._path(f"sample_{60 + k:06d}.h5"),
+                images[k],
+                {"samRx": self.theta + 0.03},
+                theta=self.theta,
+            )
+        expected = np.moveaxis(images.astype(np.uint32).sum(axis=0), 0, -1)
+
+        reader = darling.io.reader.APSRockingScan(self.directory)
+        data, motors = reader("60-62")
+        self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+        self.assertEqual(data.shape, (self.rows, self.cols, m))
+        self.assertEqual(data.dtype, np.uint32)
+        np.testing.assert_allclose(motors[0], self.theta, atol=1e-6)
+        np.testing.assert_array_equal(data, expected)
+
+        # a single scan is not affected
+        data, _ = reader("60")
+        self.assertEqual(reader.scan_params["frames_per_position"], 1)
+        self.assertEqual(data.dtype, np.uint16)
+
+        # the wrong number of frames per position is not accepted
+        reader = darling.io.reader.APSRockingScan(
+            self.directory, frames_per_position=5
+        )
+        with self.assertRaises(ValueError):
+            reader("60-62")
+
+    def test_several_frames_per_position_in_a_file(self):
+        # four frames are taken at each position of the rocking scan, in a single file
+        m, repeats = 12, 4
+        images = self._images(m * repeats)
+        theta = np.repeat(self.theta, repeats)
+        _write_scan(
+            self._path("sample_000070.h5"),
+            images,
+            {"samRx": theta + 0.03},
+            theta=theta,
+        )
+        expected = images.reshape(m, repeats, self.rows, self.cols).sum(
+            axis=1, dtype=np.uint32
+        )
+
+        reader = darling.io.reader.APSRockingScan(self.directory)
+        data, motors = reader("70")
+        self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+        self.assertEqual(data.shape, (self.rows, self.cols, m))
+        np.testing.assert_allclose(motors[0], self.theta, atol=1e-6)
+        np.testing.assert_array_equal(data, np.moveaxis(expected, 0, -1))
+
+    def test_repeated_mosa_scan(self):
+        # a rocking scan file per step of samRz, where each step is collected twice. The
+        # readback of samRz differs slightly between the repeats.
+        m, n, repeats = 12, 3, 2
+        rz = np.array([0.0, 0.1, 0.2])
+        images = self._images(m * n * repeats).reshape(
+            n, repeats, m, self.rows, self.cols
+        )
+        number = 80
+        for j in range(n):
+            for k in range(repeats):
+                _write_scan(
+                    self._path(f"sample_{number:06d}.h5"),
+                    images[j, k],
+                    {"samRx": self.theta + 0.03, "samRz": np.array([rz[j] + 1e-4 * k])},
+                    theta=self.theta,
+                )
+                number += 1
+        expected = np.moveaxis(images.astype(np.uint32).sum(axis=1), (0, 1), (3, 2))
+
+        for frames_per_position in (None, repeats):
+            reader = darling.io.reader.APSMosaScan(
+                self.directory, frames_per_position=frames_per_position
+            )
+            data, motors = reader("80-85")
+            self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+            self.assertEqual(data.shape, (self.rows, self.cols, m, n))
+            np.testing.assert_allclose(motors[0, :, 0], self.theta, atol=1e-6)
+            np.testing.assert_allclose(motors[1, 0, :], rz, atol=1e-3)
+            np.testing.assert_array_equal(data, expected)
+
+    def test_step_grid_scan(self):
+        # a step scan (as the bluesky mpe_step_grid_scan) with several frames at each motor
+        # position, all in one file. There is no fly motor and the readbacks are noisy.
+        for number, shape in ((90, (150,)), (91, (7, 120)), (92, (4, 3, 5))):
+            repeats = 3
+            names = ["samRx", "samRz", "samRy"][: len(shape)]
+            axes = [np.linspace(-0.5, 0.5, n) + 2 * k for k, n in enumerate(shape)]
+            points = int(np.prod(shape))
+            images = self._images(points * repeats).reshape(
+                *shape, repeats, self.rows, self.cols
+            )
+            index = np.repeat(np.arange(points), repeats)
+            noise = lambda: 1e-5 * self.rng.standard_normal(points * repeats)
+            readbacks = {
+                name: axis[np.unravel_index(index, shape)[k]] + noise()
+                for k, (name, axis) in enumerate(zip(names, axes))
+            }
+            _write_scan(
+                self._path(f"sample_{number:06d}.h5"),
+                images.reshape(-1, self.rows, self.cols),
+                readbacks,
+            )
+            expected = np.moveaxis(
+                images.sum(axis=len(shape), dtype=np.uint32), (-2, -1), (0, 1)
+            )
+
+            reader = darling.io.reader.APSScan(self.directory, motor_names=names)
+            data, motors = reader(str(number))
+            self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+            self.assertEqual(data.shape, (self.rows, self.cols, *shape))
+            self.assertEqual(reader.scan_params["integrated_motors"], [False] * len(shape))
+            for k, axis in enumerate(axes):
+                np.testing.assert_allclose(
+                    np.unique(np.round(motors[k], 3)), np.round(axis, 3), atol=2e-3
+                )
+            np.testing.assert_array_equal(data, expected)
+
+            # the motors are also found automatically, in the order of the motor map
+            reader = darling.io.reader.APSScan(self.directory)
+            data, _ = reader(str(number))
+            self.assertEqual(sorted(data.shape[2:]), sorted(shape))
+            self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+
+    def test_strain_scan_by_file_names(self):
+        # a strain scan with one rocking scan file per step of 2theta (obrx), named
+        # <dataset>_tth00, <dataset>_tth01, ... with a dark file before and after each.
+        m, n = 12, 4
+        tth = 8.3 + 0.01 * np.arange(n)
+        images = self._images(m * n).reshape(n, m, self.rows, self.cols)
+        darks = np.full((5, self.rows, self.cols), 7, dtype=np.uint16)
+
+        def write(folder, k, number):
+            name = f"strain_tth{k:02d}"
+            _write_scan(
+                os.path.join(folder, f"{name}_dark_before_{number - 1:06d}.h5"),
+                darks,
+                {},
+                darks=darks,
+            )
+            path = os.path.join(folder, f"{name}_{number:06d}.h5")
+            _write_scan(path, images[k], {"samRx": self.theta + 0.03}, theta=self.theta)
+            with h5py.File(path, "a") as f:
+                f["instrument/DMS/Zonda/rx"] = np.array([tth[k]])
+            _write_scan(
+                os.path.join(folder, f"{name}_dark_after_{number + 1:06d}.h5"),
+                darks,
+                {},
+                darks=darks,
+            )
+
+        def check(reader, scan_id):
+            data, motors = reader(scan_id)
+            names = reader.scan_params["motor_names"]
+            self.assertEqual(
+                names, ["instrument/SMS/E/HR/samRx", "instrument/DMS/Zonda/rx"]
+            )
+            self.assertEqual(data.shape, (self.rows, self.cols, m, n))
+            np.testing.assert_allclose(motors[1, 0, :], tth, atol=1e-5)
+            np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1), (3, 2)))
+            self.assertEqual(len(reader.config.get_dark_files(scan_id)), 2 * n)
+            np.testing.assert_allclose(reader.dark(scan_id), 7.0)
+
+        # all the files in the same folder as other scans
+        for k in range(n):
+            write(self.directory, k, 200 + 3 * k)
+        reader = darling.io.reader.APSScan(self.directory)
+        check(reader, "strain_tth*")
+        check(reader, "200-209")
+        with self.assertRaises(FileNotFoundError):
+            reader("other_tth*")
+
+        # one folder per step of 2theta
+        root = tempfile.mkdtemp()
+        try:
+            for k in range(n):
+                folder = os.path.join(root, f"strain_tth{k:02d}")
+                os.makedirs(folder)
+                write(folder, k, 300 + 3 * k)
+            reader = darling.io.reader.APSScan(os.path.join(root, "strain_tth*"))
+            self.assertEqual(len(reader.config.directories), n)
+            check(reader, "all")
+            check(reader, "303,300,306,309")
+        finally:
+            shutil.rmtree(root)
+
     def test_coupled_motors(self):
         # a strain scan where the objective hexapod follows the scattering angle with
         # two of its axes at once. These make up a single scan dimension.

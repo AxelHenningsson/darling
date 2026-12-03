@@ -28,6 +28,11 @@ OUT_DIR = "/home/s20a/cretton_dec26/analysis/rocking"
 # None finds them from the data.
 MOTORS = None
 
+# number of frames collected at each motor position, these are summed. Either repeat the scan
+# and give all the repeats in SCAN_IDS (e.g "522-526"), or take several frames per position
+# within a file. None finds the number from the motor positions.
+FRAMES_PER_POSITION = None
+
 # detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
 ROI = None
 
@@ -64,7 +69,7 @@ for scan_id in SCAN_IDS:
     pipeline.check_output(OUT_DIR, name, OVERWRITE)
 
     # load, clean and analyse
-    dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, ndim=1)
+    dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 1, FRAMES_PER_POSITION)
     background_mean, background_sigma = pipeline.remove_background(dset, BACKGROUND, SNR, ROI)
     maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY)
     maps["background_mean"] = background_mean
@@ -77,7 +82,7 @@ for scan_id in SCAN_IDS:
         dict(
             image=pipeline.masked(maps["com"][..., 0], mask),
             title=f"centre of mass {motor}",
-            cmap="jet",
+            cmap="viridis",
             label="degrees",
         ),
         dict(
@@ -94,7 +99,7 @@ for scan_id in SCAN_IDS:
             dict(
                 image=pipeline.masked(maps["fit"][..., 2], success),
                 title=f"Gaussian fit centre {motor}",
-                cmap="jet",
+                cmap="viridis",
                 label="degrees",
             )
         )
