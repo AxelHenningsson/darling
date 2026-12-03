@@ -445,7 +445,8 @@ class TestAPSReaders(unittest.TestCase):
         # a strain scan with one rocking scan file per step of 2theta (obrx), named
         # <dataset>_tth00, <dataset>_tth01, ... with a dark file before and after each.
         m, n = 12, 4
-        tth = 8.3 + 0.01 * np.arange(n)
+        # the steps of 2theta are far below a millidegree
+        tth = -0.105 + 5e-5 * np.arange(n)
         images = self._images(m * n).reshape(n, m, self.rows, self.cols)
         darks = np.full((5, self.rows, self.cols), 7, dtype=np.uint16)
         detector_y = np.array([10.0, 10.4, 10.5, 11.3])
@@ -461,7 +462,7 @@ class TestAPSReaders(unittest.TestCase):
             path = os.path.join(folder, f"{name}_{number:06d}.h5")
             _write_scan(path, images[k], {"samRx": self.theta + 0.03}, theta=self.theta)
             with h5py.File(path, "a") as f:
-                f["instrument/DMS/Zonda/rx"] = np.array([tth[k]])
+                f["instrument/DMS/Zonda/rx"] = tth[k] + 2e-6 * self.rng.standard_normal(m)
                 # the detector is moved along with the objective at each step of 2theta,
                 # but not in proportion to it.
                 f["instrument/DMS/D4_1/y"] = np.array([detector_y[k]])
@@ -484,7 +485,7 @@ class TestAPSReaders(unittest.TestCase):
                 names, ["instrument/SMS/E/HR/samRx", "instrument/DMS/Zonda/rx"]
             )
             self.assertEqual(data.shape, (self.rows, self.cols, m, n))
-            np.testing.assert_allclose(motors[1, 0, :], tth, atol=1e-5)
+            np.testing.assert_allclose(motors[1, 0, :], tth, atol=5e-6)
             np.testing.assert_array_equal(data, np.moveaxis(images, (0, 1), (3, 2)))
             self.assertEqual(len(reader.config.get_dark_files(scan_id)), 2 * n)
             np.testing.assert_allclose(reader.dark(scan_id), 7.0)

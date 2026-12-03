@@ -465,7 +465,22 @@ def motor_axis(dset, motor):
     names = dset.scan_params["motor_names"]
     path = dset.reader.config.motor_path(motor)
     if path not in names:
-        raise ValueError(f"The motor {motor} is not one of the scanned motors {names}")
+        config = dset.reader.config
+        message = f"The motor {motor} is not one of the scanned motors {names}."
+        for leader, followers in dset.scan_params.get("coupled_motors", {}).items():
+            if path in followers:
+                message += f" It moves together with {leader}."
+        short = {p: n for n, p in config.motor_map.items()}.get(path, motor)
+        if config.readbacks is not None and short in config.readbacks:
+            moved = float(np.ptp(config.readbacks[short]))
+            tolerance = config.motor_tolerances.get(short, config.motor_tolerance)
+            message += (
+                f" Its readback moves by {moved:.3g} over the scan, a motor is taken as "
+                f"scanned when it moves by more than {tolerance:.3g}."
+            )
+        else:
+            message += " No readback of it was found in the scan files."
+        raise ValueError(message)
     return names.index(path)
 
 

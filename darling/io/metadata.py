@@ -414,6 +414,10 @@ class APS20ID(object):
         ignored_motors (:obj:`list` of :obj:`str`): Datasets with a path that contains any of
             these are never taken as scanned motors.
         motor_tolerance (:obj:`float`): A motor that moves less than this over a scan is static.
+        motor_tolerances (:obj:`dict`): Tolerances of single motors, by their short name, that
+            are used instead of motor_tolerance.
+        readbacks (:obj:`dict`): The per-frame positions of all the motors that were looked at
+            in the most recently parsed scan.
         frames_per_position (:obj:`int`): The number of frames that are collected at each motor
             position. Defaults to None, in which case it is found from the motor positions.
         positions (:obj:`list` of :obj:`numpy.ndarray`): The per-frame positions of the scanned
@@ -498,6 +502,12 @@ class APS20ID(object):
         # a readback that moves less than this over a scan is considered static.
         self.motor_tolerance = 1e-3
 
+        # motors with their own tolerance. The scattering angle of the objective is scanned
+        # over a very small range in a strain scan (delta 2theta = -2 * strain * tan(theta)
+        # is below a millidegree at 42 keV), the readback of the hexapod is stable to a few
+        # microdegrees.
+        self.motor_tolerances = {"obrx": 2e-5, "obry": 2e-5, "obrz": 2e-5}
+
         # motors with positions that are correlated above this move together.
         self.coupling_tolerance = 0.99
 
@@ -506,6 +516,7 @@ class APS20ID(object):
 
         self.positions = None
         self.grid = None
+        self.readbacks = None
 
     def motor_path(self, motor):
         """Translate a short motor name (e.g samRx) to its h5 path. Full h5 paths are returned as is.
@@ -783,6 +794,7 @@ class APS20ID(object):
 
         self.positions = positions
         self.grid = grid
+        self.readbacks = readbacks
 
         return scan_params, sensors
 
@@ -957,7 +969,7 @@ class APS20ID(object):
         return [
             name
             for name, values in readbacks.items()
-            if np.ptp(values) > self.motor_tolerance
+            if np.ptp(values) > self.motor_tolerances.get(name, self.motor_tolerance)
         ]
 
     def _get_fly_motor(self, readbacks, moving, theta):
