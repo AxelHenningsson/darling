@@ -186,6 +186,10 @@ For each scan three files are written, named `<sample>_<scan id>`:
     (strain scans)
   - `motors`, and the scan parameters and the script parameters as attributes
 - `.png`: an overview figure of the main maps.
+- `_scan.png`: the intensity summed over the pixels that hold signal at each position of
+  the scan. A curve for a 1D scan, a heat map over the two motors for a 2D scan and three
+  heat maps (each summed over one motor) for a 3D scan. The values are saved as
+  `scan_intensity` in the maps file.
 
 ## Gaussian fits
 

@@ -5,6 +5,7 @@ Set the parameters below and run the script. For each scan it writes to OUT_DIR:
     <sample>_<scan>.dar5      background subtracted data, load with darling.DataSet(path)
     <sample>_<scan>_maps.h5   intensity, centre of mass, fwhm, peaks and Gaussian fit maps
     <sample>_<scan>.png       overview figure
+    <sample>_<scan>_scan.png  intensity over the scanned motors
 """
 
 import os
@@ -104,10 +105,21 @@ for scan_id in SCAN_IDS:
             )
         )
 
+    maps["scan_intensity"] = pipeline.scan_intensity(dset, mask)
+
     # save the cleaned data (.dar5), the maps (.h5) and an overview figure (.png)
     pipeline.save(dset, maps, PARAMETERS, OUT_DIR, name, OVERWRITE)
     pipeline.figure(
         panels,
         os.path.join(OUT_DIR, name + ".png"),
         suptitle=f"{name}: {dset.scan_params['scan_command']}",
+    )
+
+    # the intensity over the scanned motors, summed over the pixels that hold signal
+    maps_file = os.path.join(OUT_DIR, name + "_scan.png")
+    pipeline.scan_figure(
+        dset,
+        maps["scan_intensity"],
+        maps_file,
+        suptitle=f"{name}: intensity over the scan",
     )

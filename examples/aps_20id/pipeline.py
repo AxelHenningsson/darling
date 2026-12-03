@@ -10,6 +10,7 @@ parameters at the top and then calls the functions in this file, in this order:
                        peak segmentation and optionally a Gaussian fit of each pixel
     save               write the cleaned data as .dar5 and the maps as .h5
     figure             write an overview figure as .png
+    scan_figure        write the intensity over the scanned motors as .png
 
 The functions work for 1D, 2D and 3D scans alike.
 """
@@ -601,6 +602,73 @@ def figure(panels, path, suptitle=None):
         ax.set_title(panel["title"])
         ax.set_xlabel("detector column")
         ax.set_ylabel("detector row")
+    if suptitle:
+        fig.suptitle(suptitle)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")
+
+
+def scan_intensity(dset, mask=None):
+    """The intensity summed over the detector at each position of the scan.
+
+    Args:
+        dset (:obj:`darling.DataSet`): The (background subtracted) data set.
+        mask (:obj:`numpy.ndarray`): Pixels to sum over, shape=(rows, columns). None sums
+            over all pixels.
+
+    Returns:
+        :obj:`numpy.ndarray`: The summed intensity of shape=scan_shape.
+    """
+    total = np.zeros(dset.data.shape[2:], dtype=np.float64)
+    # row by row, to not make a copy of the data
+    for row in range(dset.data.shape[0]):
+        pixels = dset.data[row] if mask is None else dset.data[row][mask[row]]
+        total += pixels.sum(axis=0, dtype=np.float64)
+    return total
+
+
+def scan_figure(dset, intensity, path, suptitle=None):
+    """Write the intensity over the scanned motors to a png file.
+
+    A 1D scan is drawn as a curve and a 2D scan as a heat map over the two motors. A 3D
+    scan is drawn as three heat maps, each summed over one of the motors.
+
+    Args:
+        dset (:obj:`darling.DataSet`): The data set.
+        intensity (:obj:`numpy.ndarray`): Summed intensity of shape=scan_shape, see
+            scan_intensity().
+        path (:obj:`str`): The png file to write.
+        suptitle (:obj:`str`): Title of the figure.
+    """
+    ndim = intensity.ndim
+    labels = [motor_label(dset, axis) for axis in range(ndim)]
+    # the positions of each motor along its own dimension
+    positions = [
+        np.moveaxis(dset.motors[axis], axis, 0).reshape(intensity.shape[axis], -1)[:, 0]
+        for axis in range(ndim)
+    ]
+
+    if ndim == 1:
+        fig, ax = plt.subplots(figsize=(6.4, 4.6))
+        ax.plot(positions[0], intensity, "o-", color="tab:blue", markersize=4)
+        ax.set_xlabel(labels[0])
+        ax.set_ylabel("summed intensity (counts)")
+        ax.grid(alpha=0.3)
+    else:
+        pairs = [(0, 1)] if ndim == 2 else [(0, 1), (0, 2), (1, 2)]
+        fig, axes = plt.subplots(1, len(pairs), figsize=(5.6 * len(pairs), 4.6), squeeze=False)
+        for ax, (a, b) in zip(axes[0], pairs):
+            other = tuple(axis for axis in range(ndim) if axis not in (a, b))
+            image = intensity.sum(axis=other) if other else intensity
+            im = ax.pcolormesh(positions[a], positions[b], image.T, cmap="magma", shading="nearest")
+            ax.set_xlabel(labels[a])
+            ax.set_ylabel(labels[b])
+            ax.ticklabel_format(useOffset=False)
+            if other:
+                ax.set_title(f"summed over {labels[other[0]]}")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="summed intensity (counts)")
     if suptitle:
         fig.suptitle(suptitle)
     fig.tight_layout()
