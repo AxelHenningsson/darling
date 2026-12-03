@@ -364,7 +364,7 @@ class APS20ID(object):
     At 20-ID every scan is written to its own h5 file in a common folder. The files are named
     ``<sample>_<number>[.<detector>].h5``, e.g ``test_gh2_10000_000522.h5`` or
     ``test_lambda750k_10000_000458.lmd.h5``. Dark frames are collected as h5 files in the
-    separate folders ``<dataset>_darks_before`` and ``<dataset>_darks_after`` next to the data
+    separate folders ``<dataset>_dark_before`` and ``<dataset>_dark_after`` next to the data
     folder ``<dataset>``. Inside each file the layout is
 
     .. code-block:: bash
@@ -580,8 +580,8 @@ class APS20ID(object):
         """Find the folders that hold the dark frames of the scans in the data folder.
 
         The dark frames of the scans in the folder ``<dataset>`` are stored as h5 files in the
-        folders ``<dataset>_darks_before`` and ``<dataset>_darks_after``, next to the data
-        folder (``_dark_before`` and ``_dark_after`` are also recognised).
+        folders ``<dataset>_dark_before`` and ``<dataset>_dark_after``, next to the data
+        folder (``_darks_before`` and ``_darks_after`` are also recognised).
 
         Returns:
             :obj:`list` of :obj:`str`: Absolute paths to the dark folders that exist.
@@ -589,7 +589,7 @@ class APS20ID(object):
         directory = os.path.abspath(self.directory)
         folders = []
         for when in ("before", "after"):
-            for dark in ("darks", "dark"):
+            for dark in ("dark", "darks"):
                 folder = f"{directory}_{dark}_{when}"
                 if os.path.isdir(folder):
                     folders.append(folder)
@@ -598,8 +598,8 @@ class APS20ID(object):
     def get_dark_files(self, scan_id):
         """Find the dark files of a scan.
 
-        The dark frames are stored as h5 files in the folders ``<dataset>_darks_before`` and
-        ``<dataset>_darks_after`` next to the data folder ``<dataset>``, see get_dark_folders().
+        The dark frames are stored as h5 files in the folders ``<dataset>_dark_before`` and
+        ``<dataset>_dark_after`` next to the data folder ``<dataset>``, see get_dark_folders().
         All the h5 files in these folders are dark files of all the scans in the data folder.
 
         Dark files inside of the data folder itself are also found: the dark collected before

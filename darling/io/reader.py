@@ -385,7 +385,7 @@ class APSScan(Reader):
         """Load the mean dark image of a scan.
 
         The dark frames are collected before and after the scan and are stored as h5 files in
-        the folders ``<dataset>_darks_before`` and ``<dataset>_darks_after`` next to the data
+        the folders ``<dataset>_dark_before`` and ``<dataset>_dark_after`` next to the data
         folder ``<dataset>``. All the dark frames that are found are averaged.
 
         Args:
@@ -403,7 +403,7 @@ class APSScan(Reader):
         if len(dark_files) == 0:
             raise FileNotFoundError(
                 f"No dark files found for scan {scan_id}, expected h5 files in "
-                f"{os.path.abspath(self.config.directory)}_darks_before and _darks_after"
+                f"{os.path.abspath(self.config.directory)}_dark_before and _dark_after"
             )
         r1, r2, c1, c2 = roi if roi else (None, None, None, None)
         frames = []

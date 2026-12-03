@@ -135,7 +135,7 @@ class TestAPSReaders(unittest.TestCase):
         self.assertEqual(reader.dark("12", roi=(1, 4, 2, 7)).shape, (3, 5))
 
     def test_dark_folders(self):
-        # the darks are h5 files in <dataset>_darks_before and <dataset>_darks_after
+        # the darks are h5 files in <dataset>_dark_before and <dataset>_dark_after
         root = tempfile.mkdtemp()
         try:
             folder = os.path.join(root, "sample")
@@ -152,10 +152,10 @@ class TestAPSReaders(unittest.TestCase):
                 reader.dark("12")
 
             for when, darks in (("before", self.dark_before), ("after", self.dark_after)):
-                dark_folder = os.path.join(root, f"sample_darks_{when}")
+                dark_folder = os.path.join(root, f"sample_dark_{when}")
                 os.makedirs(dark_folder)
                 _write_scan(
-                    os.path.join(dark_folder, f"sample_darks_{when}_000001.h5"),
+                    os.path.join(dark_folder, f"sample_dark_{when}_000001.h5"),
                     darks,
                     {},
                     darks=darks,

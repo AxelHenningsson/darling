@@ -4,7 +4,7 @@
 
 The intensities are taken from the example data sets that ship with darling (collected at ESRF
 ID03) and are written as 20-ID style files: one fly scan in samRx per file, with the dark
-files in the folders <sample>_darks_before and <sample>_darks_after. The motor positions are those of the ID03 scans, the values carry no meaning
+files in the folders <sample>_dark_before and <sample>_dark_after. The motor positions are those of the ID03 scans, the values carry no meaning
 for 20-ID. Four samples are written:
 
     rocking/       scan 100          1D,  samRx
@@ -89,9 +89,9 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng)
 
     # the darks are in their own folders next to the data folder
     for when in ("before", "after"):
-        dark_folder = f"{folder}_darks_{when}"
+        dark_folder = f"{folder}_dark_{when}"
         os.makedirs(dark_folder, exist_ok=True)
-        write_file(os.path.join(dark_folder, f"{sample}_darks_{when}_000001.h5"), dark_frames(), True)
+        write_file(os.path.join(dark_folder, f"{sample}_dark_{when}_000001.h5"), dark_frames(), True)
 
     number = 100
     first = number
