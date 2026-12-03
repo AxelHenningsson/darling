@@ -682,3 +682,510 @@ def motor_label(dset, axis):
     path = dset.scan_params["motor_names"][axis]
     short_names = {p: name for name, p in dset.reader.config.motor_map.items()}
     return short_names.get(path, os.path.basename(path))
+
+
+# =============================================================================================
+# Resolution function: the mean profile of a pixel, see resolution.py
+# =============================================================================================
+
+FWHM = 2 * np.sqrt(2 * np.log(2))
+
+
+def short_motor_name(path):
+    """The short name of a motor from its h5 path, e.g samRx, or obrx for the objective."""
+    name = os.path.basename(path)
+    return "ob" + name if "/Zonda/" in path else name
+
+
+def load_result(maps_file, roi=None):
+    """Load the results that one of the analysis scripts saved for a scan.
+
+    Args:
+        maps_file (:obj:`str`): The <name>_maps.h5 file, <name>.dar5 is read from next to it.
+        roi (:obj:`tuple` of :obj:`int`): (row_min, row_max, column_min, column_max) of the
+            saved maps to use. None uses all of them.
+
+    Returns:
+        :obj:`dict`: data of shape=(rows, columns, *scan_shape), motors, the maps (intensity,
+            mask, com, covariance and fit when it was made), the short motor names "labels",
+            the "settings" that the scan was analysed with and "two_theta" (degrees, None
+            when the scan was not analysed as a strain scan).
+    """
+    dar5 = maps_file[: -len("_maps.h5")] + ".dar5"
+    for path in (maps_file, dar5):
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{path} does not exist")
+    window = (slice(None), slice(None))
+    if roi is not None:
+        window = (slice(roi[0], roi[1]), slice(roi[2], roi[3]))
+    result = {}
+    with h5py.File(maps_file, "r") as f:
+        for key in ("intensity", "mask", "com", "covariance", "fit"):
+            if key in f:
+                result[key] = f[key][window]
+        result["motors"] = f["motors"][()]
+        result["labels"] = [short_motor_name(p) for p in json.loads(f.attrs["motor_names"])]
+        result["settings"] = json.loads(f.attrs["settings"])
+        strain = json.loads(f.attrs.get("strain_correction_parameters", "{}"))
+        result["two_theta"] = strain.get("two_theta")
+    with h5py.File(dar5, "r") as f:
+        result["data"] = f["data"][window]
+    return result
+
+
+def pixel_gaussians(result, centre="auto", min_intensity=0.0):
+    """The centre and the covariance of the peak in each pixel.
+
+    Args:
+        result (:obj:`dict`): The results of a scan, see load_result().
+        centre (:obj:`str`): "fit" takes them from the Gaussian fit, "com" from the centre of
+            mass and the covariance of the intensity, "auto" from the fit when it was made.
+        min_intensity (:obj:`float`): Pixels with a summed intensity below this are left out.
+
+    Returns:
+        :obj:`tuple`: centres of shape=(rows, columns, ndim), covariances of
+            shape=(rows, columns, ndim, ndim), the mask of the pixels to use and the source
+            ("fit" or "com").
+    """
+    ndim = result["motors"].shape[0]
+    has_fit = "fit" in result and ndim in (1, 2)
+    if centre == "fit" and not has_fit:
+        raise ValueError("No Gaussian fit was saved for this scan, run it again with FIT = True")
+    source = "fit" if (has_fit and centre in ("fit", "auto")) else "com"
+
+    ok = result["mask"].astype(bool) & (result["intensity"] > min_intensity)
+    if source == "fit" and ndim == 1:
+        # amplitude, sigma, mean, background slope, background intercept, success
+        fit = result["fit"]
+        centres = fit[..., 2:3]
+        with np.errstate(over="ignore", invalid="ignore"):
+            covariances = (fit[..., 1] ** 2)[..., None, None]
+        ok &= fit[..., 5] == 1
+    elif source == "fit":
+        # amplitude, mean_0, mean_1, sigma_0, sigma_1, rho, success
+        fit = result["fit"]
+        centres = fit[..., 1:3]
+        s0, s1, rho = fit[..., 3], fit[..., 4], fit[..., 5]
+        covariances = np.empty((*fit.shape[:2], 2, 2))
+        covariances[..., 0, 0] = s0**2
+        covariances[..., 1, 1] = s1**2
+        covariances[..., 0, 1] = covariances[..., 1, 0] = rho * s0 * s1
+        ok &= fit[..., 6] == 1
+    else:
+        centres, covariances = result["com"], result["covariance"]
+
+    # leave out the pixels with a peak that is not within the scan, that is narrower (fwhm)
+    # than a motor step or that is wider than the scan: these are not resolved by the scan
+    variance = np.einsum("...ii->...i", covariances)
+    ok &= np.isfinite(centres).all(axis=-1) & np.isfinite(covariances).all(axis=(-1, -2))
+    for axis, positions in enumerate(motor_positions(result["motors"])):
+        span = positions.max() - positions.min()
+        step = np.median(np.abs(np.diff(positions))) if len(positions) > 1 else 0.0
+        ok &= (centres[..., axis] > positions.min()) & (centres[..., axis] < positions.max())
+        with np.errstate(invalid="ignore"):
+            ok &= (variance[..., axis] > (step / FWHM) ** 2) & (variance[..., axis] < span**2)
+    return centres, covariances, ok, source
+
+
+def fit_quality(result, centres, covariances, ok):
+    """How well a Gaussian with the fitted centre and widths describes the curve of a pixel.
+
+    The quality is the coefficient of determination (R squared) of the measured curve against
+    the Gaussian, with the height and a constant background of the Gaussian free. It is 1 for
+    a curve that is a Gaussian and drops for noisy curves and for curves with several peaks.
+
+    Args:
+        result (:obj:`dict`): The results of a scan, see load_result().
+        centres (:obj:`numpy.ndarray`): Centre of the peak of each pixel.
+        covariances (:obj:`numpy.ndarray`): Covariance of the peak of each pixel.
+        ok (:obj:`numpy.ndarray`): The pixels to compute the quality of.
+
+    Returns:
+        :obj:`numpy.ndarray`: The quality of shape=(rows, columns), nan for the other pixels.
+    """
+    data, motors = result["data"], result["motors"]
+    ndim = motors.shape[0]
+    grid = motors.reshape(ndim, -1)
+    quality = np.full(ok.shape, np.nan)
+    for row in range(data.shape[0]):
+        use = ok[row]
+        if not use.any():
+            continue
+        values = data[row][use].reshape(use.sum(), -1).astype(np.float64)
+        offsets = grid[None, :, :] - centres[row][use][:, :, None]
+        inverse = np.linalg.inv(covariances[row][use])
+        distance = np.einsum("pin,pij,pjn->pn", offsets, inverse, offsets)
+        model = np.exp(-0.5 * distance)
+        model -= model.mean(axis=1, keepdims=True)
+        values -= values.mean(axis=1, keepdims=True)
+        norm = (model**2).sum(axis=1) * (values**2).sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            quality[row, use] = (model * values).sum(axis=1) ** 2 / norm
+    return quality
+
+
+def typical_widths(covariances, ok, limit=4.0):
+    """The pixels with a width along each motor that is close to the median over the pixels.
+
+    Args:
+        covariances (:obj:`numpy.ndarray`): Covariance of the peak of each pixel.
+        ok (:obj:`numpy.ndarray`): The pixels to take the median over.
+        limit (:obj:`float`): Largest distance from the median of the log of the width, in
+            units of the scaled median absolute deviation.
+
+    Returns:
+        :obj:`numpy.ndarray`: Mask of shape=(rows, columns).
+    """
+    keep = ok.copy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        widths = 0.5 * np.log(np.einsum("...ii->...i", covariances))
+    for axis in range(widths.shape[-1]):
+        w = widths[..., axis]
+        median = np.median(w[ok])
+        spread = 1.4826 * np.median(np.abs(w[ok] - median))
+        with np.errstate(invalid="ignore"):
+            keep &= np.abs(w - median) <= limit * max(spread, 1e-3)
+    return keep
+
+
+def motor_positions(motors):
+    """The positions of each scanned motor along its own dimension."""
+    ndim = motors.shape[0]
+    return [
+        np.moveaxis(motors[axis], axis, 0).reshape(motors.shape[axis + 1], -1)[:, 0]
+        for axis in range(ndim)
+    ]
+
+
+def _offset_bins(positions, half_range, oversampling):
+    """Bin edges and centres for the offset from the centre of a peak, with a bin on zero."""
+    step = np.median(np.abs(np.diff(positions))) if len(positions) > 1 else 1.0
+    width = step / oversampling
+    n = int(np.ceil(half_range / width))
+    edges = (np.arange(-n, n + 2) - 0.5) * width
+    return edges, 0.5 * (edges[1:] + edges[:-1]), step
+
+
+def mean_profiles(result, centres, ok, half_ranges, weighting="equal", oversampling=4):
+    """The mean of the measured curves of the pixels, each shifted to the centre of its peak.
+
+    The curve of each pixel is normalised to a sum of one. The shifts are a fraction of a
+    motor step and differ between the pixels, the mean profile is therefore sampled finer
+    than the motor step.
+
+    Args:
+        result (:obj:`dict`): The results of a scan, see load_result().
+        centres (:obj:`numpy.ndarray`): Centre of the peak of each pixel.
+        ok (:obj:`numpy.ndarray`): The pixels to use.
+        half_ranges (:obj:`list` of :obj:`float`): The profiles reach this far from the centre.
+        weighting (:obj:`str`): "equal" gives each pixel the same weight, "intensity" weights
+            the pixels with their summed intensity.
+        oversampling (:obj:`int`): Number of bins per motor step.
+
+    Returns:
+        :obj:`dict`: "offsets" (list of the bin centres of each motor), "steps" (motor step
+            sizes), "projection" (list of 1D profiles, one per motor, of the intensity
+            summed over the other motors) and for 2D scans "joint" (the 2D profile) and
+            "cut" (list of 1D profiles through the centre of the 2D profile). Bins that no
+            pixel measured are nan.
+    """
+    data, motors = result["data"], result["motors"]
+    ndim = motors.shape[0]
+    positions = motor_positions(motors)
+    bins = [_offset_bins(p, h, oversampling) for p, h in zip(positions, half_ranges)]
+    sizes = [len(b[1]) for b in bins]
+
+    sums = [np.zeros(n) for n in sizes]
+    norms = [np.zeros(n) for n in sizes]
+    joint_sum = np.zeros(sizes) if ndim == 2 else None
+    joint_norm = np.zeros(sizes) if ndim == 2 else None
+
+    def index(axis, centre):
+        # the bin of each motor position for each pixel, -1 when outside of the profile
+        offset = positions[axis][None, :] - centre[:, None]
+        i = np.floor((offset - bins[axis][0][0]) / (bins[axis][0][1] - bins[axis][0][0]))
+        i = i.astype(np.int64)
+        i[(i < 0) | (i >= sizes[axis])] = -1
+        return i
+
+    for row in range(data.shape[0]):
+        use = ok[row]
+        if not use.any():
+            continue
+        values = data[row][use].astype(np.float64)
+        total = values.reshape(len(values), -1).sum(axis=1)
+        weight = total if weighting == "intensity" else np.ones(len(values))
+        values *= (weight / total).reshape(-1, *[1] * ndim)
+        indices = [index(axis, centres[row][use][:, axis]) for axis in range(ndim)]
+        for axis in range(ndim):
+            other = tuple(a + 1 for a in range(ndim) if a != axis)
+            curve = values.sum(axis=other)
+            inside = indices[axis] >= 0
+            sums[axis] += np.bincount(indices[axis][inside], curve[inside], sizes[axis])
+            w = np.broadcast_to(weight[:, None], inside.shape)
+            norms[axis] += np.bincount(indices[axis][inside], w[inside], sizes[axis])
+        if ndim == 2:
+            inside = (indices[0][:, :, None] >= 0) & (indices[1][:, None, :] >= 0)
+            flat = (indices[0][:, :, None] * sizes[1] + indices[1][:, None, :])[inside]
+            n = sizes[0] * sizes[1]
+            joint_sum += np.bincount(flat, values[inside], n).reshape(sizes)
+            w = np.broadcast_to(weight[:, None, None], inside.shape)
+            joint_norm += np.bincount(flat, w[inside], n).reshape(sizes)
+
+    def mean(total, norm):
+        # bins that only a few pixels reach are noisy and are left out
+        out = np.full(total.shape, np.nan)
+        enough = norm > 0.05 * norm.max() if norm.max() > 0 else norm > 0
+        out[enough] = total[enough] / norm[enough]
+        return out
+
+    profiles = dict(
+        offsets=[b[1] for b in bins],
+        steps=[float(b[2]) for b in bins],
+        projection=[mean(s, n) for s, n in zip(sums, norms)],
+    )
+    if ndim == 2:
+        profiles["joint"] = mean(joint_sum, joint_norm)
+        # the cut through the centre: the bins within half a motor step of the centre
+        cuts = []
+        for axis in range(2):
+            other = 1 - axis
+            near = np.abs(profiles["offsets"][other]) <= 0.5 * profiles["steps"][other]
+            total = np.compress(near, joint_sum, axis=other).sum(axis=other)
+            norm = np.compress(near, joint_norm, axis=other).sum(axis=other)
+            cuts.append(mean(total, norm))
+        profiles["cut"] = cuts
+    return profiles
+
+
+def fitted_profile(offsets, sigmas, weights, max_pixels=50000, seed=0):
+    """The mean of the Gaussians that were fitted to the pixels, each centred on zero.
+
+    Args:
+        offsets (:obj:`numpy.ndarray`): Where to evaluate the profile.
+        sigmas (:obj:`numpy.ndarray`): The fitted width of each pixel.
+        weights (:obj:`numpy.ndarray`): The weight of each pixel.
+        max_pixels (:obj:`int`): A random selection of this many pixels is used.
+
+    Returns:
+        :obj:`numpy.ndarray`: The profile, with a maximum of one.
+    """
+    if len(sigmas) > max_pixels:
+        keep = np.random.default_rng(seed).choice(len(sigmas), max_pixels, replace=False)
+        sigmas, weights = sigmas[keep], weights[keep]
+    profile = np.zeros(len(offsets))
+    for start in range(0, len(sigmas), 2000):
+        s = sigmas[start : start + 2000, None]
+        w = weights[start : start + 2000, None]
+        profile += (w * np.exp(-0.5 * (offsets[None, :] / s) ** 2) / s).sum(axis=0)
+    return profile / profile.max()
+
+
+def half_maximum_width(x, y):
+    """The full width at half maximum of a curve, read off the curve itself (nan if not found)."""
+    valid = np.isfinite(y)
+    x, y = x[valid], y[valid]
+    if len(y) < 3:
+        return np.nan
+    peak = int(np.argmax(y))
+    half = 0.5 * y[peak]
+    crossings = []
+    for direction in (-1, 1):
+        i = peak
+        while 0 <= i + direction < len(y) and y[i + direction] > half:
+            i += direction
+        j = i + direction
+        if not 0 <= j < len(y):
+            return np.nan
+        crossings.append(x[i] + (x[j] - x[i]) * (y[i] - half) / (y[i] - y[j]))
+    return float(crossings[1] - crossings[0])
+
+
+def fit_profile(x, y):
+    """Fit a Gaussian on a constant background to a 1D profile.
+
+    Returns:
+        :obj:`tuple`: The fwhm (nan when the fit fails) and the fitted curve at x.
+    """
+    from scipy.optimize import curve_fit
+
+    def model(x, amplitude, mean, sigma, offset):
+        return amplitude * np.exp(-0.5 * ((x - mean) / sigma) ** 2) + offset
+
+    valid = np.isfinite(y)
+    width = half_maximum_width(x, y)
+    if valid.sum() < 5 or not np.isfinite(width):
+        return np.nan, np.full(len(x), np.nan)
+    start = [np.nanmax(y), x[valid][np.argmax(y[valid])], width / FWHM, 0.0]
+    try:
+        parameters, _ = curve_fit(model, x[valid], y[valid], p0=start, maxfev=5000)
+    except RuntimeError:
+        return np.nan, np.full(len(x), np.nan)
+    return float(FWHM * abs(parameters[2])), model(x, *parameters)
+
+
+def fit_joint_profile(offsets, joint):
+    """Fit a 2D Gaussian on a constant background to the 2D profile.
+
+    Returns:
+        :obj:`numpy.ndarray`: The covariance of the Gaussian, shape=(2, 2), nan when the fit
+            fails.
+    """
+    from scipy.optimize import curve_fit
+
+    x, y = np.meshgrid(offsets[0], offsets[1], indexing="ij")
+    valid = np.isfinite(joint)
+
+    def model(xy, amplitude, x0, y0, sx, sy, rho, offset):
+        u, v = (xy[0] - x0) / sx, (xy[1] - y0) / sy
+        return amplitude * np.exp(-0.5 * (u**2 + v**2 - 2 * rho * u * v) / (1 - rho**2)) + offset
+
+    # start from the moments of the profile
+    w = np.where(valid, joint, 0.0)
+    w = np.clip(w - 0.1 * w.max(), 0, None)
+    if valid.sum() < 10 or w.sum() <= 0:
+        return np.full((2, 2), np.nan)
+    sx = np.sqrt((w * x**2).sum() / w.sum())
+    sy = np.sqrt((w * y**2).sum() / w.sum())
+    rho = np.clip((w * x * y).sum() / w.sum() / (sx * sy), -0.9, 0.9)
+    start = [np.nanmax(joint), 0.0, 0.0, sx, sy, rho, 0.0]
+    bounds = (
+        [0, -np.inf, -np.inf, 1e-12, 1e-12, -0.999, -np.inf],
+        [np.inf, np.inf, np.inf, np.inf, np.inf, 0.999, np.inf],
+    )
+    try:
+        p, _ = curve_fit(model, (x[valid], y[valid]), joint[valid], p0=start, bounds=bounds)
+    except (RuntimeError, ValueError):
+        return np.full((2, 2), np.nan)
+    return np.array([[p[3] ** 2, p[5] * p[3] * p[4]], [p[5] * p[3] * p[4], p[4] ** 2]])
+
+
+def covariance_widths(covariance):
+    """The widths (fwhm) of a 2D Gaussian with the given covariance.
+
+    Returns:
+        :obj:`dict`: "projection" is the width along each motor of the Gaussian summed over
+            the other motor, "cut" the width along each motor of the cut through the centre
+            (what a 1D scan of that motor sees), "principal" the widths along the long and
+            the short axis of the Gaussian, "slope" the slope of the long axis (motor 0 per
+            unit of motor 1) and "rho" the correlation between the two motors.
+    """
+    c = np.asarray(covariance, dtype=float)
+    if not np.isfinite(c).all():
+        nan = [np.nan, np.nan]
+        return dict(projection=nan, cut=nan, principal=nan, slope=np.nan, rho=np.nan)
+    sigma = np.sqrt(np.diag(c))
+    rho = c[0, 1] / (sigma[0] * sigma[1])
+    values, vectors = np.linalg.eigh(c)
+    long_axis = vectors[:, 1]
+    return dict(
+        projection=[float(v) for v in FWHM * sigma],
+        cut=[float(v) for v in FWHM * sigma * np.sqrt(max(1 - rho**2, 0))],
+        principal=[float(v) for v in FWHM * np.sqrt(np.clip(values[::-1], 0, None))],
+        slope=float(long_axis[0] / long_axis[1]) if long_axis[1] != 0 else np.inf,
+        rho=float(rho),
+    )
+
+
+def reciprocal_covariance(covariance, rocking_axis, strain_axis, two_theta, per_two_theta, scale):
+    """The covariance of a rocking against 2theta scan in reciprocal space, relative to |q|.
+
+    A shift in 2theta changes the length of q by |q| * delta 2theta / (2 tan(theta)) and
+    turns it by half of the shift. The rocking angle without this turn is the direction of q
+    in the crystal, across the scattering vector.
+
+    Args:
+        covariance (:obj:`numpy.ndarray`): Covariance in units of the motors, shape=(2, 2).
+        rocking_axis (:obj:`int`): Motor dimension of the rocking motor.
+        strain_axis (:obj:`int`): Motor dimension of the 2theta motor.
+        two_theta (:obj:`float`): The scattering angle in degrees.
+        per_two_theta (:obj:`float`): Shift of the rocking motor per degree of 2theta, 0.5.
+        scale (:obj:`float`): Degrees of 2theta per unit of the strain motor.
+
+    Returns:
+        :obj:`numpy.ndarray`: Covariance of (q across / |q|, q along / |q|), shape=(2, 2).
+            Both are without unit, q along / |q| is a strain.
+    """
+    transform = np.zeros((2, 2))
+    transform[0, rocking_axis] = np.radians(1.0)
+    transform[0, strain_axis] = -per_two_theta * np.radians(scale)
+    transform[1, strain_axis] = -np.radians(scale) / (2 * np.tan(np.radians(two_theta / 2)))
+    return transform @ np.asarray(covariance) @ transform.T
+
+
+def resolution_figure(result, profiles, quality, ok, curves, ellipses, path, suptitle=None):
+    """Write the mean profiles to a png file.
+
+    Args:
+        result (:obj:`dict`): The results of a scan, see load_result().
+        profiles (:obj:`dict`): The measured mean profiles, see mean_profiles().
+        quality (:obj:`numpy.ndarray`): The fit quality of each pixel, see fit_quality().
+        ok (:obj:`numpy.ndarray`): The pixels that were used.
+        curves (:obj:`list` of :obj:`dict`): For each motor the curves to draw over the
+            measured profile, label -> curve at the offsets of the motor, on the scale
+            of the measured profile with a maximum of one.
+        ellipses (:obj:`dict`): For 2D scans, label -> covariance to draw at half maximum.
+        path (:obj:`str`): The png file to write.
+        suptitle (:obj:`str`): Title of the figure.
+    """
+    labels = result["labels"]
+    ndim = len(labels)
+    joint = profiles.get("joint")
+    n = ndim + (joint is not None) + 1
+    fig, axes = plt.subplots(1, n, figsize=(5.6 * n, 4.6), squeeze=False)
+    axes = list(axes[0])
+
+    # the fit quality over the detector, the pixels that were not used are greyed out
+    ax = axes.pop()
+    im = ax.imshow(quality, cmap="viridis", vmin=0, vmax=1, interpolation="nearest")
+    ax.imshow(np.where(ok, np.nan, 1.0), cmap="gray", vmin=0, vmax=1.5, alpha=0.75,
+              interpolation="nearest")
+    ax.set_title(f"fit quality, {ok.sum()} pixels used (others in grey)")
+    ax.set_xlabel("detector column")
+    ax.set_ylabel("detector row")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="R squared")
+
+    if joint is not None:
+        ax = axes.pop(0)
+        x, y = profiles["offsets"]
+        im = ax.pcolormesh(x, y, (joint / np.nanmax(joint)).T, cmap="magma", shading="nearest")
+        angle = np.linspace(0, 2 * np.pi, 200)
+        circle = np.sqrt(2 * np.log(2)) * np.array([np.cos(angle), np.sin(angle)])
+        styles = [("w", "-"), ("c", "--")]
+        for (label, covariance), (colour, line) in zip(ellipses.items(), styles):
+            if np.isfinite(covariance).all():
+                values, vectors = np.linalg.eigh(covariance)
+                points = vectors @ (np.sqrt(np.clip(values, 0, None))[:, None] * circle)
+                ax.plot(points[0], points[1], color=colour, linestyle=line, label=label)
+        ax.set_facecolor("black")
+        ax.set_xlim(x[0], x[-1])
+        ax.set_ylim(y[0], y[-1])
+        ax.set_xlabel(f"{labels[0]} from the centre of the peak")
+        ax.set_ylabel(f"{labels[1]} from the centre of the peak")
+        ax.set_title("mean profile, half maximum contours")
+        ax.legend(fontsize=7, loc="upper right", facecolor="0.6")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="normalised intensity")
+
+    for axis, ax in enumerate(axes):
+        x = profiles["offsets"][axis]
+        projection = profiles["projection"][axis]
+        name = "measured" if ndim == 1 else "measured, summed over the other motor(s)"
+        ax.plot(x, projection / np.nanmax(projection), "o", color="tab:blue", ms=3, label=name)
+        if "cut" in profiles:
+            cut = profiles["cut"][axis]
+            ax.plot(x, cut / np.nanmax(cut), "s", color="tab:orange", ms=3,
+                    label="measured, cut through the centre")
+        for (label, curve), colour in zip(curves[axis].items(), ["k", "tab:red", "tab:green"]):
+            if np.isfinite(curve).any():
+                ax.plot(x, curve, color=colour, lw=1.2, label=label)
+        ax.set_xlabel(f"{labels[axis]} from the centre of the peak")
+        ax.set_ylabel("normalised intensity")
+        ax.set_ylim(-0.05, 1.45)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=7, loc="upper right")
+    if suptitle:
+        fig.suptitle(suptitle)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")

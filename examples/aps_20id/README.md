@@ -28,7 +28,7 @@ Open a script, set the parameters in the block at the top, and run it (from an I
 ```python
 DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE"
 SCAN_IDS = ["530-560"]
-OUT_DIR = "/home/s20a/cretton_dec26/analysis/mosa"
+OUT_DIR = "/home/s20a/cretton_dec26_analysis/analysis/mosa"
 MOTORS = None
 ROI = None
 BACKGROUND = "auto"
@@ -211,3 +211,19 @@ python make_test_data.py /tmp/aps_test_data
 
 Then point `DATA_DIR` of a script at one of the folders it wrote, e.g
 `/tmp/aps_test_data/mosa` with `SCAN_IDS = ["100-226"]`.
+
+## Resolution function (`resolution.py`)
+
+Run this after the scans are analysed, it reads the `<name>.dar5` and `<name>_maps.h5` files.
+For each scan it shifts the curve of every pixel to the fitted centre of its peak and averages
+the pixels, which gives the mean profile of a pixel along each scanned motor, centred on zero.
+Only pixels with a clean peak are used (`MIN_FIT_QUALITY`, `WIDTH_OUTLIERS`), the figure shows
+which ones. It writes `<name>_resolution.png`, `<name>_resolution.h5` and
+`<name>_resolution.txt` with the widths (fwhm):
+
+- rolling: run it on a 1D scan of the rolling motor (analysed with `rocking.py`) or on a mosa
+  scan.
+- rocking and 2theta: run it on a theta-2theta scan analysed with `strain.py` and `FIT = True`.
+  The widths are given summed over the other motor and as a cut through the centre (what a 1D
+  scan sees), along the long and short axis of the profile, and in reciprocal space relative
+  to |q| (across q for the rocking direction, along q for the strain direction).

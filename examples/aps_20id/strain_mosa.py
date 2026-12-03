@@ -35,7 +35,7 @@ DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE"
 SCAN_IDS = ["SAMPLE_tth*"]
 
 # folder to write the results to
-OUT_DIR = "/home/s20a/cretton_dec26/analysis/strain_mosa"
+OUT_DIR = "/home/s20a/cretton_dec26_analysis/analysis/strain_mosa"
 
 # the scanned motor(s) in the order of the motor dimensions, e.g ["samRx", "samRz", "obrx"].
 # None finds them from the data.
