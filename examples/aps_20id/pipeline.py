@@ -22,6 +22,7 @@ import time
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import uniform_filter
 
 import darling
 
@@ -695,46 +696,75 @@ def _robust_sigma(values):
     return sigma if sigma > 0 else np.std(values)
 
 
-def frame_signal(dset, mode="auto", roi=None, pixel_snr=5.0):
-    """The intensity above the background in each frame of a scan, against the noise.
+def _local_significance(z, size, stride=7):
+    """Box sums of a noise normalised image, in units of their own noise.
 
-    The data set must hold the data as it was loaded, without the background removed. Two
-    numbers are made for each frame: the intensity summed over the detector after the
-    background is subtracted, and the number of pixels that are far above their own noise.
-    The noise of the summed intensity is measured as the scatter of the sum between the
-    frames (the dark frames or the frames of the scan, the larger one), so it holds all that
-    changes from frame to frame (also offsets that are common to all the pixels, which the
-    noise of the single pixels does not show).
+    The image is summed over a box of size x size pixels around each pixel. The level and
+    the noise of the box sums are measured from the box sums of the image itself (median and
+    scaled median deviation), so that noise which is shared between neighbouring pixels and
+    offsets of the whole frame do not count as signal.
+    """
+    # the sum over the box divided by the square root of the number of pixels in it. Boxes
+    # at the edge of the detector hold fewer pixels.
+    smooth = uniform_filter(z, size, mode="constant")
+    smooth /= np.sqrt(uniform_filter(np.ones_like(z), size, mode="constant")) / size
+    sample = smooth[::stride, ::stride]
+    smooth -= np.median(sample)
+    smooth /= max(_robust_sigma(sample), 1e-12)
+    return smooth
+
+
+def frame_signal(
+    dset, mode="auto", roi=None, sizes=(2, 6, 20), pixel_clip=5.0, false_alarm=0.01, width=1
+):
+    """Search each frame of a scan for a small signal above the noise.
+
+    The data set must hold the data as it was loaded, without the background removed. Each
+    frame has its background subtracted and is divided by the noise of each pixel. It is
+    then summed over a small box around each pixel, which adds up a signal that is spread
+    over the box while the noise averages out. The highest box of a frame, in units of the
+    noise of the boxes of that frame, is the local significance of the frame. Pure noise
+    also has a highest box (about 5 to 6 sigma on a large detector), so a frame holds signal
+    when its highest box stands out from those of the other frames of the scan. The highest
+    boxes of frames of noise follow an extreme value (Gumbel) distribution, which is fitted
+    to the frames of the scan (by their median and median deviation, so that a few frames
+    with signal do not change it). The threshold is the height that noise reaches in any
+    frame and box size of the scan with a probability of false_alarm.
 
     Args:
         dset (:obj:`darling.DataSet`): The data set as loaded, see load().
-        mode (:obj:`str`): Where the background and the noise are taken from. "dark" uses
-            the dark frames of the scan, "scan" the scan itself (the median of each pixel
-            over the scan and the scatter of the frames around the median frame, which
-            needs signal in less than half of the frames). "auto" is "dark" when the scan
-            has at least 3 dark frames, else "scan".
+        mode (:obj:`str`): Where the background and the noise of each pixel are taken from.
+            "dark" uses the dark frames of the scan, "scan" the scan itself (the median of
+            each pixel over the scan and its scatter, which needs signal in less than half
+            of the frames). "auto" is "dark" when the scan has at least 3 dark frames,
+            else "scan".
         roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
-        pixel_snr (:obj:`float`): A pixel is counted as bright in a frame when it is this
-            many times its noise above its background.
+        sizes (:obj:`tuple` of :obj:`int`): The side lengths of the boxes, in pixels.
+        pixel_clip (:obj:`float`): A single pixel counts for at most this many times its
+            noise, so that one hot readout does not make a box significant.
+        false_alarm (:obj:`float`): The probability that a scan of only noise has a frame
+            above the threshold.
+        width (:obj:`int`): The number of neighbouring frames that are summed before the
+            search (an odd number), for a signal that stays over several frames of the scan.
 
     Returns:
-        :obj:`dict`: With one value per frame, in the shape of the scan:
+        :obj:`dict`: With, for each box size and each frame, shape=(len(sizes), frames):
 
-            - total: the summed intensity above the background (counts).
-            - significance: total in units of its noise. With the dark frames as the
-              reference this is relative to no beam, else relative to the median frame.
-            - bright: the number of pixels above pixel_snr.
-            - bright_significance: bright above its median over the scan, in units of its
-              scatter over the scan.
+            - peak: the highest box of the frame, in units of the noise of the boxes.
+            - chance: the probability that noise gives a box this high somewhere in the scan.
+            - row, column: the detector pixel at the centre of the highest box.
 
-            and noise (of total, counts), scan_noise (the scatter of total between the frames
-            of the scan, counts), reference ("dark" or "scan"), dark_frames (their number),
-            strongest (index of the frame with the highest significance), strongest_frame and
-            mean_frame (background subtracted images) and background_mean, background_sigma.
+            and threshold (the peak above which a frame holds signal, for each box size),
+            best (index of the box size with the most significant frame), strongest
+            (index of that frame), the images for the best box size strongest_frame (the box
+            sums of the strongest frame), max_frame (the highest box sum of each pixel over
+            the scan), mean_frame (the box sums of the mean of all the frames), mean_peak
+            (the highest box of the mean frame for each size, with mean_row, mean_column),
+            reference ("dark" or "scan"), dark_frames, background_mean, background_sigma.
     """
     reader, scan_id = dset.reader, dset.scan_params["scan_id"]
-    scan_shape = dset.data.shape[2:]
     data = dset.data.reshape(*dset.data.shape[:2], -1)
+    frames = data.shape[2]
     repeats = dset.scan_params.get("frames_per_position", 1)
 
     darks = None
@@ -747,12 +777,12 @@ def frame_signal(dset, mode="auto", roi=None, pixel_snr=5.0):
 
     if darks is not None:
         # the data is the sum of several frames per motor position, so is its background.
-        mean = darks.mean(axis=0, dtype=np.float64) * repeats
-        sigma = darks.std(axis=0, dtype=np.float64) * np.sqrt(repeats)
+        mean = (darks.mean(axis=0, dtype=np.float64) * repeats).astype(np.float32)
+        sigma = (darks.std(axis=0, dtype=np.float64) * np.sqrt(repeats)).astype(np.float32)
         log(f"background: mean of {len(darks)} dark frames")
     else:
-        mean = np.empty(data.shape[:2], dtype=np.float64)
-        sigma = np.empty(data.shape[:2], dtype=np.float64)
+        mean = np.empty(data.shape[:2], dtype=np.float32)
+        sigma = np.empty(data.shape[:2], dtype=np.float32)
         # row by row, to not make a float copy of the data
         for row in range(data.shape[0]):
             values = data[row].astype(np.float32)
@@ -762,108 +792,132 @@ def frame_signal(dset, mode="auto", roi=None, pixel_snr=5.0):
     # a pixel that reads the same value in all the frames gets a noise floor of one count.
     sigma = np.maximum(sigma, 1.0)
 
-    total = np.empty(data.shape[2])
-    bright = np.empty(data.shape[2])
-    mean_frame = np.zeros(data.shape[:2])
-    for i in range(data.shape[2]):
-        frame = data[..., i] - mean
-        total[i] = frame.sum()
-        bright[i] = np.count_nonzero(frame > pixel_snr * sigma)
-        mean_frame += frame / data.shape[2]
+    cache = {}
 
-    scan_noise = _robust_sigma(total)
-    if darks is not None:
-        # the noise of the sum of one frame is the larger one of the scatter between the dark
-        # frames (few frames, so not well known) and between the frames of the scan. Added to
-        # this is the noise of the mean dark that is subtracted from the frame.
-        dark_noise = darks.sum(axis=(1, 2), dtype=np.float64).std(ddof=1)
-        frame_noise = max(dark_noise * np.sqrt(repeats), scan_noise)
-        noise = np.sqrt(frame_noise**2 + (repeats * dark_noise) ** 2 / len(darks))
-        significance = total / noise
-    else:
-        noise = scan_noise
-        significance = (total - np.median(total)) / noise
+    def normalised(i):
+        # frame i and its neighbours along the scan, in units of the noise
+        first, last = max(i - width // 2, 0), min(i + width // 2, frames - 1)
+        for j in range(first, last + 1):
+            if j not in cache:
+                cache[j] = np.clip((data[..., j] - mean) / sigma, -pixel_clip, pixel_clip)
+        for j in [j for j in cache if j < first]:
+            del cache[j]
+        if first == last:
+            return cache[i]
+        return sum(cache[j] for j in range(first, last + 1)) / np.sqrt(last - first + 1)
 
-    # the dark frames can not tell how many pixels are bright by chance (their noise is
-    # measured from the same few frames), so this is compared between the frames of the scan.
-    typical = np.median(bright)
-    spread = max(_robust_sigma(bright), np.sqrt(typical), 1.0)
-    strongest = int(np.argmax(significance))
+    peak = np.empty((len(sizes), frames))
+    position = np.empty((len(sizes), frames), dtype=int)
+    max_frames = np.full((len(sizes), *data.shape[:2]), -np.inf, dtype=np.float32)
+    mean_frame = np.zeros(data.shape[:2], dtype=np.float64)
+    for i in range(frames):
+        z = normalised(i)
+        mean_frame += cache[i]
+        for s, size in enumerate(sizes):
+            boxes = _local_significance(z, size)
+            position[s, i] = np.argmax(boxes)
+            peak[s, i] = boxes.flat[position[s, i]]
+            np.maximum(max_frames[s], boxes, out=max_frames[s])
+        if (i + 1) % 50 == 0:
+            log(f"searched {i + 1} of the {frames} frames")
+
+    # the distribution of the highest box of a frame of noise (Gumbel), from the median and
+    # the median deviation of the frames: median = location - scale * log(log(2)) and
+    # median deviation = 0.767 * scale.
+    typical = np.median(peak, axis=1, keepdims=True)
+    scale = np.median(np.abs(peak - typical), axis=1, keepdims=True) / 0.767
+    scale = np.maximum(scale, 0.05)
+    location = typical + scale * np.log(np.log(2))
+    trials = peak.size
+    chance = -np.expm1(-np.exp(-(peak - location) / scale))
+    chance = -np.expm1(trials * np.log1p(-np.minimum(chance, 1 - 1e-12)))
+    threshold = (location - scale * np.log(-np.log1p(-false_alarm) / trials))[:, 0]
+    best, strongest = np.unravel_index(np.argmin(chance - 1e-9 * peak), peak.shape)
+
+    # the mean of all the frames holds what is there in all of them
+    mean_frame = (mean_frame / np.sqrt(frames)).astype(np.float32)
+    mean_boxes = [_local_significance(mean_frame, size) for size in sizes]
+    mean_position = np.array([np.argmax(boxes) for boxes in mean_boxes])
+
+    row0, column0 = (roi[0], roi[2]) if roi else (0, 0)
+    rows, columns = np.unravel_index(position, data.shape[:2])
+    mean_rows, mean_columns = np.unravel_index(mean_position, data.shape[:2])
     return {
-        "total": total.reshape(scan_shape),
-        "significance": significance.reshape(scan_shape),
-        "bright": bright.reshape(scan_shape),
-        "bright_significance": ((bright - typical) / spread).reshape(scan_shape),
-        "noise": float(noise),
-        "scan_noise": float(scan_noise),
+        "sizes": np.array(sizes),
+        "peak": peak,
+        "chance": chance,
+        "threshold": threshold,
+        "row": rows + row0,
+        "column": columns + column0,
+        "best": int(best),
+        "strongest": int(strongest),
+        "strongest_frame": _local_significance(normalised(strongest), sizes[best]),
+        "max_frame": max_frames[best],
+        "mean_frame": mean_boxes[best],
+        "mean_peak": np.array([boxes.max() for boxes in mean_boxes]),
+        "mean_row": mean_rows + row0,
+        "mean_column": mean_columns + column0,
         "reference": "dark" if darks is not None else "scan",
         "dark_frames": 0 if darks is None else len(darks),
-        "strongest": strongest,
-        "strongest_frame": data[..., strongest] - mean,
-        "mean_frame": mean_frame,
         "background_mean": mean,
         "background_sigma": sigma,
     }
 
 
-def signal_figure(x, xlabel, signal, detection, pixel_snr, path, suptitle=None):
-    """Write the signal of each frame of a scan to a png file, see frame_signal().
+def signal_figure(x, xlabel, signal, roi, path, suptitle=None):
+    """Write the search for signal in the frames of a scan to a png file, see frame_signal().
 
     Args:
         x (:obj:`numpy.ndarray`): The motor position (or the number) of each frame.
         xlabel (:obj:`str`): The label of x.
         signal (:obj:`dict`): The output of frame_signal().
-        detection (:obj:`float`): The significance above which a frame holds signal.
-        pixel_snr (:obj:`float`): The threshold that the bright pixels were counted with.
+        roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
         path (:obj:`str`): The png file to write.
         suptitle (:obj:`str`): Title of the figure.
     """
-    total = signal["total"].ravel()
-    significance = signal["significance"].ravel()
-    bright = signal["bright"].ravel()
-    bright_significance = signal["bright_significance"].ravel()
-    # the level of no signal: no beam (dark frames) or the median frame of the scan
-    zero = 0.0 if signal["reference"] == "dark" else np.median(total)
+    sizes, best, strongest = signal["sizes"], signal["best"], signal["strongest"]
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.8))
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.4))
     ax = axes[0, 0]
-    ax.axhspan(
-        zero - detection * signal["noise"],
-        zero + detection * signal["noise"],
-        color="0.88",
-        label=f"within {detection:g} sigma of the noise",
-    )
-    ax.axhline(zero, color="0.5", linewidth=0.8)
-    ax.plot(x, total, "o-", color="tab:blue", markersize=4, linewidth=1)
-    found = significance > detection
-    ax.plot(x[found], total[found], "o", color="tab:red", markersize=6, label="signal")
+    for s, size in enumerate(sizes):
+        (line,) = ax.plot(
+            x, signal["peak"][s], "o-", markersize=3, linewidth=1, label=f"{size} x {size} pixels"
+        )
+        ax.axhline(signal["threshold"][s], color=line.get_color(), linestyle="--", linewidth=1)
+        found = signal["peak"][s] > signal["threshold"][s]
+        ax.plot(x[found], signal["peak"][s][found], "o", markersize=9, mfc="none", color="k")
+    ax.plot([], [], "--", color="0.4", linewidth=1, label="threshold")
+    ax.plot([], [], "o", markersize=9, mfc="none", color="k", label="signal")
     ax.set_xlabel(xlabel)
-    ax.set_ylabel("summed intensity above the background (counts)")
-    ax.set_title("summed intensity of each frame")
+    ax.set_ylabel("highest box of the frame (sigma)")
+    ax.set_title("local significance of each frame")
     ax.ticklabel_format(axis="x", useOffset=False)
-    ax.legend(loc="best", frameon=False)
+    ax.legend(loc="best", frameon=False, title="box size", fontsize=8)
 
-    ax = axes[0, 1]
-    ax.plot(x, bright, "o-", color="tab:blue", markersize=4, linewidth=1)
-    found = bright_significance > detection
-    ax.plot(x[found], bright[found], "o", color="tab:red", markersize=6, label="signal")
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("number of pixels")
-    ax.set_title(f"pixels more than {pixel_snr:g} sigma above their background")
-    ax.ticklabel_format(axis="x", useOffset=False)
-    if found.any():
-        ax.legend(loc="best", frameon=False)
-
-    best = signal["strongest"]
+    rows, columns = signal["max_frame"].shape
+    row0, column0 = (roi[0], roi[2]) if roi else (0, 0)
+    extent = (column0 - 0.5, column0 + columns - 0.5, row0 + rows - 0.5, row0 - 0.5)
+    size = sizes[best]
+    spot = (signal["column"][best, strongest], signal["row"][best, strongest])
     images = [
-        (signal["strongest_frame"], f"strongest frame ({xlabel} = {x[best]:.6g})"),
-        (signal["mean_frame"], "mean of all the frames"),
+        (axes[0, 1], signal["max_frame"], "highest of all the frames", None),
+        (
+            axes[1, 0],
+            signal["strongest_frame"],
+            f"strongest frame ({xlabel} = {x[strongest]:.6g})",
+            spot,
+        ),
+        (axes[1, 1], signal["mean_frame"], "mean of all the frames", None),
     ]
-    for ax, (image, title) in zip(axes[1], images):
-        vmin, vmax = np.percentile(image, [1, 99.9])
-        im = ax.imshow(image, cmap="magma", vmin=vmin, vmax=vmax, interpolation="nearest")
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="counts above the background")
-        ax.set_title(title)
+    for ax, image, title, mark in images:
+        vmax = max(np.max(image), 6.0)
+        im = ax.imshow(
+            image, cmap="magma", vmin=0, vmax=vmax, extent=extent, interpolation="nearest"
+        )
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="sigma")
+        if mark is not None:
+            ax.plot(*mark, "o", markersize=18, mfc="none", color="cyan")
+        ax.set_title(f"{title}, {size} x {size} pixel boxes", fontsize=10)
         ax.set_xlabel("detector column")
         ax.set_ylabel("detector row")
     if suptitle:

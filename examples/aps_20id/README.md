@@ -231,30 +231,41 @@ which ones. It writes `<name>_resolution.png`, `<name>_resolution.h5` and
 ## Is there any signal? (`frame_signal.py`)
 
 For a scan where it is not clear that anything diffracts (e.g a rocking scan over a weak
-reflection). Set `DATA_DIR` and `SCAN_IDS` as for `rocking.py` and run it. Nothing is
-thresholded: the background is subtracted from each frame and the frame is summed over the
-detector (or the `ROI`), so that a signal that is too weak to see in the single pixels still
-shows in the sum. The sum of each frame is compared to its noise, which is the scatter of the
-sum between the dark frames or between the frames of the scan (the larger one). The number of
-pixels far above their own noise (`PIXEL_SNR`) is counted as well, this finds a signal that
-sits in only a few pixels. The log and `<name>_signal.txt` say whether any frame is more than
-`DETECTION` (5) sigma above the background, and give the smallest summed intensity that would
-have been found:
+reflection), and where the signal may be small and only there in a few frames. Set `DATA_DIR`
+and `SCAN_IDS` as for `rocking.py` and run it. Nothing is thresholded. The background is
+subtracted from each frame and the frame is divided by the noise of each pixel. The frame is
+then searched with small boxes (`BOX_SIZES`, 2, 6 and 20 pixels wide): the sum over a box
+adds up a signal that is spread over the box while the noise averages out, so a spot that is
+too weak to see in the single pixels still shows. The highest box of a frame, in units of the
+noise of the boxes of that frame, is the local significance of the frame.
+
+Noise alone also has a highest box, about 5 to 6 sigma on a large detector. The threshold is
+therefore set from the frames of the scan itself, such that a scan of only noise is reported
+as signal with a probability of `FALSE_ALARM` (1 %). The log and `<name>_signal.txt` give, for
+each box size, the strongest frame, where it is on the detector and the chance that noise
+gives a box this high somewhere in the scan:
 
 ```
-noise of the summed intensity of a frame   739.2 counts (zero is the mean of the 20 dark frames)
-strongest frame                            4488 counts   (6.07 sigma) at samRx = 0.365274
-smallest sum that would be found           3696 counts
-SIGNAL: 1 of the 150 frames are above 5 sigma in the summed intensity, 1 in the number of bright pixels
+boxes of 6 x 6 pixels
+  highest box of a frame, median of the frames   4.02 sigma
+  threshold for signal                           7.09 sigma
+  strongest frame                                9.72 sigma at samRx = 0.365274, row 62, column 203 (chance that this is noise: 1.2e-06)
+  frames with signal                             2
+SIGNAL in 2 of the 150 frames, samRx = 0.364275 to 0.365274
 ```
 
-`<name>_signal.png` shows the two curves over the scan, the strongest frame and the mean of
-all the frames (both background subtracted), `<name>_signal.h5` holds the same.
+`<name>_signal.png` shows the highest box of each frame over the scan with the thresholds,
+and three images of the box sums: the highest of all the frames (where on the detector
+anything happened during the scan), the strongest frame and the mean of all the frames.
+`<name>_signal.txt` lists the highest box and its place for every frame.
 
-- The noise of the sum grows with the square root of the number of pixels, so a `ROI` around
-  the place where the signal is expected finds a much weaker signal than the full detector.
-- A sum that is above the noise by the same amount in all the frames is a background that
-  comes with the beam, not a reflection. Look for a peak on top of it.
+- A real signal stays at the same row and column in the frames next to each other, and it
+  shows as a spot in the image of the highest of all the frames.
+- `FRAMES = 3` (or 5, ...) sums the neighbouring frames before the search. Use it when the
+  signal is expected to stay over several steps of the scan, it then shows much better.
 - `BACKGROUND = "scan"` takes the background of each pixel as its median over the scan, for
-  scans without dark files (e.g the lambda detector). It needs signal in less than half of
-  the frames.
+  scans without dark files (e.g the lambda detector). It also removes a background that comes
+  with the beam, but a signal that is there in more than half of the frames is removed too.
+- Something that is there in all the frames shows in the image of the mean of all the frames
+  (with `BACKGROUND = "dark"`), its highest box is given in the log.
+- A `ROI` makes the search faster and lowers the threshold a little, but it is not needed.
