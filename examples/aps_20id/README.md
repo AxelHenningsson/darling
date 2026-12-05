@@ -6,6 +6,7 @@ Each script handles one type of scan:
 | Script | Scan | Motors |
 |---|---|---|
 | `rocking.py` | 1D rocking | `samRx` |
+| `weak_rocking.py` | 1D rocking with a very weak signal | `samRx` (or `samRz`) |
 | `mosa.py` | 2D mosaicity | `samRx`, `samRz` |
 | `strain.py` | 2D theta-2theta strain | `samRx`, `obrx` |
 | `strain_mosa.py` | 3D strain-mosaicity | `samRx`, `samRz`, `obrx` |
@@ -293,3 +294,39 @@ out in several kinds of metrics, or next to each other, are reported as signal.
 When several frames are taken at each motor position, they are summed by the reader (see
 above) and the log says `summed 10 frames at each motor position`. Check that this number is
 what was collected.
+
+## Rocking curve maps of a weak signal (`weak_rocking.py`)
+
+`rocking.py` thresholds each readout against the noise of a single pixel, which leaves
+nothing when the signal is a few counts on a few counts of noise. `weak_rocking.py` first
+cleans and smooths the frames as `frame_signal.py` does (dark, hot readouts, the offsets of
+the detector rows, binning and a Gaussian of `SMOOTH` pixels), so the maps have a resolution
+of about `SMOOTH` pixels but a noise that is low enough to see the signal. For each pixel of
+the smoothed frames the background is its median over the scan and the noise is its scatter
+over the scan, so the signal must be there in less than half of the frames.
+
+A readout (a pixel in a frame) is kept as signal when it is more than `SNR` (3) times the
+noise above the background, and when it hangs together with other such readouts, over the
+detector and over neighbouring frames, in a group of at least `MIN_SIZE` detector pixels.
+Noise also gives readouts above the threshold, but only in small groups. The log says how
+many groups there are and how many are kept:
+
+```
+836 groups of readouts above 3 sigma, the largest of 37280 pixels, 6 of at least 6283 pixels are kept
+4.7 % of the detector holds signal
+rocking curve of the pixels with signal: peak at samRz = 1.827
+  FWHM of the Gaussian fit 0.04969 (motor step 0.02)
+```
+
+It writes `<name>_weak.png` (summed intensity, centre of mass, FWHM and the highest readout
+in sigma of each pixel), `<name>_weak_curve.png` (the rocking curve of the grain: the frames
+summed over the pixels with signal, with a Gaussian fit), `<name>_weak_frames.png` (the
+frames around the peak in units of the noise) and `<name>_weak_maps.h5`.
+
+- `SMOOTH`: 20 to 40 with one frame at each motor position, 10 with 10 frames at each
+  position. It sets the resolution of the maps.
+- `FRAMES = 3` averages neighbouring frames, when the rocking curve is several steps wide.
+- If noise is left in the maps raise `SNR` or `MIN_SIZE`, if the signal is cut lower them.
+- The width of the rocking curve of a pixel can only be measured when the motor step is
+  smaller than it. With a coarse step the centre of mass map and the rocking curve of the
+  grain are what the scan gives.

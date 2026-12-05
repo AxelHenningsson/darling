@@ -1142,6 +1142,137 @@ def metrics_figure(x, xlabel, metrics, detection, path, suptitle=None):
 
 
 # =============================================================================================
+# Maps of a scan with a weak signal, see weak_rocking.py
+# =============================================================================================
+
+
+def weak_signal(stack, width=1):
+    """What changes over the scan in the smoothed frames, in counts and in units of the noise.
+
+    The median of each pixel over the scan is its background (so the signal must be there in
+    less than half of the frames), and the scatter of the pixel over the scan is its noise.
+
+    Args:
+        stack (:obj:`numpy.ndarray`): The smoothed frames, see smoothed_frames(). It is
+            changed in place to the frames without the background, in counts.
+        width (:obj:`int`): The number of neighbouring frames that are averaged.
+
+    Returns:
+        :obj:`tuple` of :obj:`numpy.ndarray`: The frames without the background (the same
+            array as stack), the noise of each pixel of shape=(rows, columns) and the
+            background of each pixel.
+    """
+    frames = len(stack)
+    background = np.median(stack, axis=0)
+    stack -= background
+    # an offset that is left in a frame (the beam or the detector drifts)
+    stack -= np.median(stack.reshape(frames, -1), axis=1)[:, None, None]
+    if width > 1:
+        # the first and the last frames have fewer neighbours to average with
+        stack[:] = uniform_filter1d(stack, width, axis=0, mode="constant")
+        stack /= uniform_filter1d(np.ones(frames), width, mode="constant")[:, None, None]
+    # a scan has too few frames to know the noise of one pixel well, so it is averaged over
+    # the pixels around it.
+    sigma = 1.4826 * np.median(np.abs(stack - np.median(stack, axis=0)), axis=0)
+    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(np.float32)
+    sigma = np.maximum(sigma, max(0.1 * np.median(sigma), 1e-12))
+    return stack, sigma, background
+
+
+def weak_maps(residual, sigma, positions, snr=3.0, min_size=0):
+    """The maps of a 1D scan with a weak signal: intensity, centre and width of each pixel.
+
+    Only the parts of the scan that are above the noise and that hang together are used: a
+    readout (a pixel in a frame) counts when it is more than snr times the noise above the
+    background, and when it is part of a connected group of such readouts (connected over
+    the detector and over neighbouring frames) of at least min_size readouts. Noise also
+    gives readouts above the threshold, but in small groups.
+
+    Args:
+        residual (:obj:`numpy.ndarray`): The frames without the background, of
+            shape=(frames, rows, columns), see weak_signal().
+        sigma (:obj:`numpy.ndarray`): The noise of each pixel, shape=(rows, columns).
+        positions (:obj:`numpy.ndarray`): The motor position of each frame.
+        snr (:obj:`float`): The threshold in units of the noise.
+        min_size (:obj:`int`): The smallest connected group of readouts that is kept.
+
+    Returns:
+        :obj:`dict`: The maps of shape=(rows, columns): mask (True where there is signal),
+            intensity (summed over the scan, counts), com (centre of mass position of the
+            motor), fwhm (from the second moment), peak (the motor position of the highest
+            readout) and significance (the highest readout in units of the noise). Also
+            kept, the readouts that are used, of shape=(frames, rows, columns), and
+            group_sizes, the sizes of all the connected groups.
+    """
+    positions = np.asarray(positions, dtype=np.float64)
+    above = residual > snr * sigma
+    groups, number = label(above)
+    sizes = np.bincount(groups.ravel())[1:] if number else np.zeros(0, dtype=int)
+    large = np.flatnonzero(sizes >= min_size) + 1
+    kept = np.isin(groups, large)
+
+    weights = np.where(kept, residual, 0).astype(np.float64)
+    intensity = weights.sum(axis=0)
+    mask = intensity > 0
+    safe = np.where(mask, intensity, 1.0)
+    shape = (-1, 1, 1)
+    com = (weights * positions.reshape(shape)).sum(axis=0) / safe
+    variance = (weights * (positions.reshape(shape) - com) ** 2).sum(axis=0) / safe
+    highest = np.argmax(weights, axis=0)
+    significance = np.take_along_axis(residual, highest[None], axis=0)[0] / sigma
+    maps = {
+        "mask": mask,
+        "intensity": intensity,
+        "com": np.where(mask, com, np.nan),
+        "fwhm": np.where(mask, FWHM * np.sqrt(variance), np.nan),
+        "peak": np.where(mask, positions[highest], np.nan),
+        "significance": np.where(mask, significance, np.nan),
+        "kept": kept,
+        "group_sizes": sizes,
+    }
+    return maps
+
+
+def weak_curve(residual, sigma, mask, binning=1):
+    """The curve of a weak signal over the scan: the frames summed over the pixels with signal.
+
+    Args:
+        residual (:obj:`numpy.ndarray`): The frames without the background, of
+            shape=(frames, rows, columns), in counts per detector pixel.
+        sigma (:obj:`numpy.ndarray`): The noise of each pixel, shape=(rows, columns).
+        mask (:obj:`numpy.ndarray`): The pixels to sum over, shape=(rows, columns).
+        binning (:obj:`int`): The binning of the frames, to give the sum in counts.
+
+    Returns:
+        :obj:`tuple` of :obj:`numpy.ndarray`: The summed intensity of each frame (counts) and
+            its noise, measured from the frames themselves as the scatter of the same sum
+            over the frames where the mask holds no signal.
+    """
+    curve = residual[:, mask].sum(axis=1, dtype=np.float64) * binning**2
+    noise = _robust_sigma(curve)
+    return curve, np.full(len(curve), noise)
+
+
+def curve_figure(x, xlabel, curve, noise, fit, fwhm, path, suptitle=None):
+    """Write the curve of the signal over the scan, with its Gaussian fit, to a png file."""
+    fig, ax = plt.subplots(figsize=(6.6, 4.6))
+    ax.axhline(0, color="0.6", linewidth=0.8)
+    ax.errorbar(x, curve, yerr=noise, fmt="o", color="tab:blue", markersize=4, capsize=2)
+    if np.isfinite(fwhm):
+        ax.plot(x, fit, "-", color="tab:red", label=f"Gaussian fit, FWHM {fwhm:.4g}")
+        ax.legend(frameon=False)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("intensity of the pixels with signal (counts)")
+    ax.ticklabel_format(axis="x", useOffset=False)
+    if suptitle:
+        ax.set_title(suptitle, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")
+
+
+# =============================================================================================
 # Resolution function: the mean profile of a pixel, see resolution.py
 # =============================================================================================
 
