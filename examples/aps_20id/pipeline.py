@@ -22,7 +22,13 @@ import time
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import (
+    center_of_mass,
+    gaussian_filter,
+    label,
+    median_filter,
+    uniform_filter1d,
+)
 
 import darling
 
@@ -696,24 +702,6 @@ def _robust_sigma(values):
     return sigma if sigma > 0 else np.std(values)
 
 
-def _local_significance(z, size, stride=7):
-    """Box sums of a noise normalised image, in units of their own noise.
-
-    The image is summed over a box of size x size pixels around each pixel. The level and
-    the noise of the box sums are measured from the box sums of the image itself (median and
-    scaled median deviation), so that noise which is shared between neighbouring pixels and
-    offsets of the whole frame do not count as signal.
-    """
-    # the sum over the box divided by the square root of the number of pixels in it. Boxes
-    # at the edge of the detector hold fewer pixels.
-    smooth = uniform_filter(z, size, mode="constant")
-    smooth /= np.sqrt(uniform_filter(np.ones_like(z), size, mode="constant")) / size
-    sample = smooth[::stride, ::stride]
-    smooth -= np.median(sample)
-    smooth /= max(_robust_sigma(sample), 1e-12)
-    return smooth
-
-
 def _deviation(values):
     """Values minus their median, in units of their scatter (not changed by a few outliers)."""
     values = np.asarray(values, dtype=np.float64)
@@ -721,314 +709,385 @@ def _deviation(values):
     return np.nan_to_num((values - np.nanmedian(values)) / (sigma if sigma > 0 else 1.0))
 
 
-def frame_signal(
-    dset,
-    mode="auto",
-    roi=None,
-    sizes=(2, 6, 20),
-    pixel_clip=5.0,
-    false_alarm=0.01,
-    width=1,
-    remove_static=True,
-    detection=5.0,
-    pixel_snr=3.0,
-):
-    """Search each frame of a scan for a small signal above the noise.
+def smoothed_frames(dset, mode="auto", roi=None, binning=4, smooth=30.0, median=3, stripes=True):
+    """The frames of a scan with the noise of the single pixels taken away.
 
     The data set must hold the data as it was loaded, without the background removed. Each
-    frame has its background subtracted and is divided by the noise of each pixel. It is
-    then summed over a small box around each pixel, which adds up a signal that is spread
-    over the box while the noise averages out. The highest box of a frame, in units of the
-    noise of the boxes of that frame, is the local significance of the frame. Pure noise
-    also has a highest box (about 5 to 6 sigma on a large detector), so a frame holds signal
-    when its highest box stands out from those of the other frames of the scan. The highest
-    boxes of frames of noise follow an extreme value (Gumbel) distribution, which is fitted
-    to the frames of the scan (by their median and median deviation, so that a few frames
-    with signal do not change it). The threshold is the height that noise reaches in any
-    frame and box size of the scan with a probability of false_alarm.
+    frame has the mean dark frame subtracted, single hot readouts are removed with a median
+    filter, the offset of each detector row is removed (the rows of the gh2 camera shift
+    up and down together from frame to frame, which gives stripes that are much stronger
+    than a weak signal), and the frame is binned and then smoothed with a Gaussian.
 
     Args:
         dset (:obj:`darling.DataSet`): The data set as loaded, see load().
-        mode (:obj:`str`): Where the background and the noise of each pixel are taken from.
-            "dark" uses the dark frames of the scan, "scan" the scan itself (the median of
-            each pixel over the scan and its scatter, which needs signal in less than half
-            of the frames). "auto" is "dark" when the scan has at least 3 dark frames,
-            else "scan".
+        mode (:obj:`str`): "dark" subtracts the mean of the dark frames of the scan, "none"
+            subtracts nothing, "auto" is "dark" when the scan has dark frames.
         roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
-        sizes (:obj:`tuple` of :obj:`int`): The side lengths of the boxes, in pixels.
-        pixel_clip (:obj:`float`): A single pixel counts for at most this many times its
-            noise, so that one hot readout does not make a box significant.
-        false_alarm (:obj:`float`): The probability that a scan of only noise has a frame
-            above the threshold.
-        width (:obj:`int`): The number of neighbouring frames that are summed before the
-            search (an odd number), for a signal that stays over several frames of the scan.
-        remove_static (:obj:`bool`): Subtract the mean of all the frames of the scan from
-            each frame, so that what is the same in all the frames does not count.
-        detection (:obj:`float`): A frame stands out in a metric when it is this many times
-            the scatter between the frames away from the median frame.
-        pixel_snr (:obj:`float`): The threshold of the metric that measures the bright area
-            of the frame, after it is smoothed with the middle one of the box sizes.
+        binning (:obj:`int`): The frames are binned by this many pixels in each direction.
+        smooth (:obj:`float`): The sigma of the Gaussian in detector pixels, 0 for none.
+        median (:obj:`int`): The size of the median filter in detector pixels, 0 for none.
+        stripes (:obj:`bool`): Subtract the median of each detector row from the row.
 
     Returns:
-        :obj:`dict`: With, for each box size and each frame, shape=(len(sizes), frames):
-
-            - peak: the highest box of the frame, in units of the noise of the boxes.
-            - chance: the probability that noise gives a box this high somewhere in the scan.
-            - row, column: the detector pixel at the centre of the highest box.
-
-            metrics, a list with one dict for each metric of the frames (see frame_signal.py
-            for what they are) with the keys name, unit, values (one for each frame),
-            deviation (values minus their median over the scan, in units of their scatter
-            over the scan), found (True for the frames that stand out) and two_sided,
-
-            and threshold (the peak above which a frame holds signal, for each box size),
-            best (index of the box size with the most significant frame), strongest
-            (index of that frame), the images for the best box size strongest_frame (the box
-            sums of the strongest frame), max_frame (the highest box sum of each pixel over
-            the scan), mean_frame (the box sums of the mean of all the frames), mean_peak
-            (the highest box of the mean frame for each size, with mean_row, mean_column),
-            reference ("dark" or "scan"), dark_frames, background_mean, background_sigma.
+        :obj:`numpy.ndarray`: The frames of shape=(frames, rows // binning, columns // binning)
+            in counts per detector pixel.
     """
     reader, scan_id = dset.reader, dset.scan_params["scan_id"]
     data = dset.data.reshape(*dset.data.shape[:2], -1)
     frames = data.shape[2]
-    repeats = dset.scan_params.get("frames_per_position", 1)
+    rows, columns = data.shape[0] // binning, data.shape[1] // binning
 
-    darks = None
+    dark = 0.0
     if mode in ("auto", "dark") and len(reader.config.get_dark_files(scan_id)) > 0:
-        darks = reader.dark_frames(scan_id, roi)
-    if mode == "dark" and (darks is None or len(darks) < 3):
-        raise ValueError(f"BACKGROUND = 'dark' needs at least 3 dark frames for scan {scan_id}")
-    if darks is not None and len(darks) < 3:
-        darks = None
-
-    if darks is not None:
-        # the data is the sum of several frames per motor position, so is its background.
-        mean = (darks.mean(axis=0, dtype=np.float64) * repeats).astype(np.float32)
-        sigma = (darks.std(axis=0, dtype=np.float64) * np.sqrt(repeats)).astype(np.float32)
-        log(f"background: mean of {len(darks)} dark frames")
+        dark = reader.dark(scan_id, roi=roi) * dset.scan_params.get("frames_per_position", 1)
+        log("background: subtracted the mean of the dark frames")
+    elif mode == "dark":
+        raise FileNotFoundError(f"BACKGROUND = 'dark' but scan {scan_id} has no dark files")
     else:
-        mean = np.empty(data.shape[:2], dtype=np.float32)
-        sigma = np.empty(data.shape[:2], dtype=np.float32)
-        # row by row, to not make a float copy of the data
-        for row in range(data.shape[0]):
-            values = data[row].astype(np.float32)
-            mean[row] = np.median(values, axis=1)
-            sigma[row] = 1.4826 * np.median(np.abs(values - mean[row][:, None]), axis=1)
-        log("background: median of each pixel over the scan")
-    # a pixel that reads the same value in all the frames gets a noise floor of one count.
-    sigma = np.maximum(sigma, 1.0)
+        log("background: no dark frames are subtracted")
 
-    # what is the same in all the frames: the mean frame, in units of the noise
-    static = np.zeros(data.shape[:2], dtype=np.float32)
+    stack = np.empty((frames, rows, columns), dtype=np.float32)
+    log(f"smoothing {frames} frames to {rows} x {columns} pixels, {stack.nbytes / 1e9:.2f} GB")
     for i in range(frames):
-        static += np.clip((data[..., i] - mean) / sigma, -pixel_clip, pixel_clip) / frames
-    if remove_static:
-        log("subtracted the mean of all the frames from each frame")
+        frame = data[..., i].astype(np.float32) - dark
+        if median and median > 1:
+            frame = median_filter(frame, size=median)
+        if stripes:
+            frame -= np.median(frame, axis=1, keepdims=True)
+        frame = frame[: rows * binning, : columns * binning]
+        frame = frame.reshape(rows, binning, columns, binning).mean(axis=(1, 3))
+        if smooth and smooth > 0:
+            frame = gaussian_filter(frame, smooth / binning)
+        stack[i] = frame
+        if (i + 1) % 50 == 0:
+            log(f"smoothed {i + 1} of the {frames} frames")
+    return stack
 
-    cache = {}
 
-    def normalised(i):
-        # frame i and its neighbours along the scan, in units of the noise
-        first, last = max(i - width // 2, 0), min(i + width // 2, frames - 1)
-        for j in range(first, last + 1):
-            if j not in cache:
-                cache[j] = np.clip((data[..., j] - mean) / sigma, -pixel_clip, pixel_clip)
-                if remove_static:
-                    cache[j] -= static
-        for j in [j for j in cache if j < first]:
-            del cache[j]
-        if first == last:
-            return cache[i]
-        return sum(cache[j] for j in range(first, last + 1)) / np.sqrt(last - first + 1)
+def frame_signal(
+    stack,
+    width=1,
+    scale_static=True,
+    components=0,
+    detection=5.0,
+    false_alarm=0.01,
+    level=3.0,
+):
+    """Search the smoothed frames of a scan for a weak signal, see frame_signal.py.
 
-    peak = np.empty((len(sizes), frames))
-    position = np.empty((len(sizes), frames), dtype=int)
-    max_frames = np.full((len(sizes), *data.shape[:2]), -np.inf, dtype=np.float32)
+    Two things are made from the frames. The first is the track: the place of the maximum
+    of each smoothed frame as it is. The second is the significance of each frame: the part
+    that is the same in all the frames (the median frame, scaled to each frame) is
+    subtracted and what is left is divided by the noise of each pixel, which is measured as
+    the scatter of the pixel over the scan. A number of metrics of this significance image
+    are made for each frame.
+
+    Args:
+        stack (:obj:`numpy.ndarray`): The smoothed frames, see smoothed_frames(). It is
+            changed in place to the significance of each frame.
+        width (:obj:`int`): The number of neighbouring frames that are averaged.
+        scale_static (:obj:`bool`): Fit the amplitude and the offset of the static part to
+            each frame (for a beam that changes in intensity), else subtract it as it is.
+        components (:obj:`int`): The number of principal components of the frames to remove
+            after the static part, for patterns that come and go over the scan.
+        detection (:obj:`float`): A frame stands out in a metric when it is this many times
+            the scatter between the frames away from the median frame.
+        false_alarm (:obj:`float`): The probability that a scan of noise gives a signal in
+            the metrics that have a threshold from the statistics of noise.
+        level (:obj:`float`): The significance above which a pixel counts as bright.
+
+    Returns:
+        :obj:`dict`: With
+
+            - metrics: a list with one dict for each metric with the keys name, group, unit, values
+              (one for each frame), deviation (values minus their median over the scan in
+              units of their scatter), found (the frames that stand out) and two_sided.
+            - track_row, track_column: the place of the maximum of each smoothed frame.
+            - usual_row, usual_column: the median of the track.
+            - row, column: the place of the most significant pixel of each frame.
+            - area_row, area_column: the centre of the largest connected area of each frame.
+            - peak: the significance of that pixel, and threshold for it.
+            - static: the median frame, amplitude: its amplitude in each frame.
+            - highest: the highest significance of each pixel over the scan.
+            - along_rows, along_columns: the highest significance over the columns (rows)
+              for each frame, shape=(frames, rows) and (frames, columns).
+            - strongest: the index of the frame with the highest peak, strongest_frame: its
+              significance image.
+
+            All places are in pixels of the binned frames.
+    """
+    frames, rows, columns = stack.shape
+    flat = stack.reshape(frames, -1)
+
+    # the track: where the maximum of each smoothed frame is
+    track = np.argmax(flat, axis=1)
+    track_row, track_column = np.unravel_index(track, (rows, columns))
+    usual_row, usual_column = np.median(track_row), np.median(track_column)
+
+    # subtract what is the same in all the frames
+    static = np.median(stack, axis=0)
+    amplitude = np.ones(frames)
+    template = static.ravel() - static.mean()
+    norm = max(float(template @ template), 1e-30)
+    for i in range(frames):
+        if scale_static:
+            amplitude[i] = float(template @ flat[i]) / norm
+        flat[i] -= amplitude[i] * static.ravel()
+        flat[i] -= flat[i].mean()
+    if components:
+        # the patterns that explain most of what changes between the frames
+        u, singular, vt = np.linalg.svd(flat, full_matrices=False)
+        flat -= (u[:, :components] * singular[:components]) @ vt[:components]
+    if width > 1:
+        # the first and the last frames have fewer neighbours, these are scaled such that
+        # the noise is the same in all the frames
+        stack[:] = uniform_filter1d(stack, width, axis=0, mode="constant")
+        share = uniform_filter1d(np.ones(frames), width, mode="constant")
+        stack /= np.sqrt(share)[:, None, None].astype(np.float32)
+
+    # in units of the noise of each pixel, which is its scatter over the scan. A scan has
+    # too few frames to know the noise of one pixel well, so it is averaged over the pixels
+    # around it.
+    centre = np.median(stack, axis=0)
+    sigma = 1.4826 * np.median(np.abs(stack - centre), axis=0)
+    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(np.float32)
+    sigma = np.maximum(sigma, max(0.1 * np.median(sigma), 1e-12))
+    stack -= centre
+    stack /= sigma
+
     names = [
-        "summed intensity",
-        f"area above {pixel_snr:g} sigma",
-        "spread of the smoothed frame",
-        "skewness of the smoothed frame",
-        "centroid along the rows",
-        "centroid along the columns",
+        "most significant pixel",
+        f"area above {level:g} sigma",
+        f"largest connected area above {level:g} sigma",
+        "intensity of the largest connected area",
+        "spread of the frame",
+        "skewness of the frame",
+        "gradient of the frame",
         "correlation with the frame before",
     ]
-    other = {name: np.full(frames, np.nan) for name in names}
-    # weights of the first moments, such that noise gives a moment with a spread of one
-    row_weights = np.arange(data.shape[0]) - (data.shape[0] - 1) / 2
-    row_weights /= np.sqrt(max((row_weights**2).sum() * data.shape[1], 1))
-    column_weights = np.arange(data.shape[1]) - (data.shape[1] - 1) / 2
-    column_weights /= np.sqrt(max((column_weights**2).sum() * data.shape[0], 1))
-    middle = len(sizes) // 2
-    before = []
+    values = {name: np.full(frames, np.nan) for name in names}
+    place = np.argmax(flat, axis=1)
+    row, column = np.unravel_index(place, (rows, columns))
+    # the centre of the largest connected area of each frame
+    area_row, area_column = np.full(frames, np.nan), np.full(frames, np.nan)
     for i in range(frames):
-        z = normalised(i)
-        for s, size in enumerate(sizes):
-            boxes = _local_significance(z, size)
-            position[s, i] = np.argmax(boxes)
-            peak[s, i] = boxes.flat[position[s, i]]
-            np.maximum(max_frames[s], boxes, out=max_frames[s])
-            if s == middle:
-                # one value for each box, to compare with the frame before (the last one
-                # that shares no frame with this one when neighbouring frames are summed)
-                before.append(boxes[size // 2 :: size, size // 2 :: size].ravel())
-                if len(before) > width:
-                    other[names[6]][i] = np.corrcoef(before[-1], before.pop(0))[0, 1]
-                # the statistics of the frame after it is smoothed with this box, which
-                # takes away the noise of the single pixels
-                average, spread = boxes.mean(dtype=np.float64), boxes.std(dtype=np.float64)
-                other[names[1]][i] = np.count_nonzero(boxes > pixel_snr)
-                other[names[2]][i] = spread
-                cubed = np.mean((boxes - average) ** 3, dtype=np.float64)
-                other[names[3]][i] = cubed / max(spread, 1e-12) ** 3
-        other[names[0]][i] = z.sum(dtype=np.float64) / np.sqrt(z.size)
-        other[names[4]][i] = row_weights @ z.sum(axis=1, dtype=np.float64)
-        other[names[5]][i] = column_weights @ z.sum(axis=0, dtype=np.float64)
-        if (i + 1) % 50 == 0:
-            log(f"searched {i + 1} of the {frames} frames")
+        z = stack[i]
+        bright = z > level
+        values[names[0]][i] = z[row[i], column[i]]
+        values[names[1]][i] = np.count_nonzero(bright)
+        regions, number = label(bright)
+        values[names[2]][i] = values[names[3]][i] = 0
+        if number:
+            sizes = np.bincount(regions.ravel())[1:]
+            largest = regions == np.argmax(sizes) + 1
+            values[names[2]][i] = sizes.max()
+            values[names[3]][i] = z[largest].sum(dtype=np.float64)
+            area_row[i], area_column[i] = center_of_mass(z, largest)
+        spread = z.std(dtype=np.float64)
+        values[names[4]][i] = spread
+        values[names[5]][i] = np.mean((z - z.mean()) ** 3, dtype=np.float64) / spread**3
+        gradient_rows, gradient_columns = np.gradient(z)
+        values[names[6]][i] = np.sqrt(np.mean(gradient_rows**2 + gradient_columns**2))
+        if i >= width:
+            # the last frame that shares no frame with this one
+            values[names[7]][i] = np.corrcoef(flat[i], flat[i - width])[0, 1]
 
-    # the distribution of the highest box of a frame of noise (Gumbel), from the median and
-    # the median deviation of the frames: median = location - scale * log(log(2)) and
-    # median deviation = 0.767 * scale.
-    typical = np.median(peak, axis=1, keepdims=True)
-    scale = np.median(np.abs(peak - typical), axis=1, keepdims=True) / 0.767
-    scale = np.maximum(scale, 0.05)
-    location = typical + scale * np.log(np.log(2))
-    trials = peak.size
-    chance = -np.expm1(-np.exp(-(peak - location) / scale))
-    chance = -np.expm1(trials * np.log1p(-np.minimum(chance, 1 - 1e-12)))
-    threshold = (location - scale * np.log(-np.log1p(-false_alarm) / trials))[:, 0]
-    best, strongest = np.unravel_index(np.argmin(chance - 1e-9 * peak), peak.shape)
+    # the highest pixel of a frame of noise follows an extreme value (Gumbel) distribution,
+    # from the median and the median deviation of the frames: median = location - scale *
+    # log(log(2)) and median deviation = 0.767 * scale.
+    peak = values[names[0]]
+    scale = max(np.median(np.abs(peak - np.median(peak))) / 0.767, 0.05)
+    location = np.median(peak) + scale * np.log(np.log(2))
+    threshold = location - scale * np.log(-np.log1p(-false_alarm) / frames)
 
-    # the mean of all the frames holds what is there in all of them
-    mean_frame = static * np.sqrt(frames)
-    mean_boxes = [_local_significance(mean_frame, size) for size in sizes]
-    mean_position = np.array([np.argmax(boxes) for boxes in mean_boxes])
+    def metric(name, unit, numbers, group, found=None, two_sided=False, low=False):
+        deviation = _deviation(numbers)
+        if found is None:
+            signed = np.abs(deviation) if two_sided else (-deviation if low else deviation)
+            found = signed > detection
+        return {
+            "name": name,
+            "group": group,
+            "unit": unit,
+            "values": np.asarray(numbers, dtype=np.float64),
+            "deviation": deviation,
+            "found": found,
+            "two_sided": two_sided,
+            "low": low,
+        }
 
-    row0, column0 = (roi[0], roi[2]) if roi else (0, 0)
-    rows, columns = np.unravel_index(position, data.shape[:2])
-    mean_rows, mean_columns = np.unravel_index(mean_position, data.shape[:2])
+    # how far the maximum of the smoothed frame is from where it usually is
+    distance = np.hypot(track_row - usual_row, track_column - usual_column)
+    # how far the most significant pixel moves to the frame before or after: in noise it is
+    # anywhere in the frame, a signal that stays keeps it in place. The chance that noise
+    # puts it within this distance, in any of the frames of the scan.
+    step = np.hypot(np.diff(row), np.diff(column))
+    nearest = np.minimum(np.r_[step, np.inf], np.r_[np.inf, step])
+    chance = np.minimum(np.pi * np.maximum(nearest, 1.0) ** 2 / (rows * columns), 1.0)
 
-    # all the metrics of the frames, and the frames that stand out in each of them
-    metrics = []
-    for s, size in enumerate(sizes):
-        metrics.append(
-            {
-                "name": f"highest box, {size} x {size} pixels",
-                "unit": "sigma",
-                "values": peak[s],
-                "deviation": _deviation(peak[s]),
-                "found": peak[s] > threshold[s],
-                "threshold": float(threshold[s]),
-            }
-        )
-    for s, size in enumerate(sizes):
-        # how far the highest box is from where it usually is
-        distance = np.hypot(rows[s] - np.median(rows[s]), columns[s] - np.median(columns[s]))
-        metrics.append(
-            {
-                "name": f"distance of the highest box, {size} x {size} pixels",
-                "unit": "pixels",
-                "values": distance,
-                "deviation": _deviation(distance),
-            }
-        )
-    units = ["sigma", "pixels", "sigma", "", "sigma", "sigma", ""]
-    for name, unit in zip(names, units):
-        metrics.append(
-            {"name": name, "unit": unit, "values": other[name], "deviation": _deviation(other[name])}
-        )
-        metrics[-1]["two_sided"] = name.startswith("centroid")
-    for metric in metrics:
-        metric.setdefault("two_sided", False)
-        if "found" not in metric:
-            deviation = metric["deviation"]
-            metric["found"] = (np.abs(deviation) if metric["two_sided"] else deviation) > detection
+    # metrics of one group measure the same thing in different ways
+    metrics = [
+        metric("distance of the maximum from its usual place", "pixels", distance, "place"),
+        metric("row of the maximum", "pixels", track_row, "place", two_sided=True),
+        metric("column of the maximum", "pixels", track_column, "place", two_sided=True),
+        metric(names[0], "sigma", peak, "pixel", found=peak > threshold),
+        metric(
+            "distance of the most significant pixel to the next frame",
+            "pixels",
+            nearest,
+            "stays",
+            found=chance * 2 * frames < false_alarm,
+            low=True,
+        ),
+        metric(names[1], "pixels", values[names[1]], "area"),
+        metric(names[2], "pixels", values[names[2]], "area"),
+        metric(names[3], "sigma", values[names[3]], "area"),
+        metric(names[4], "sigma", values[names[4]], "distribution"),
+        metric(names[5], "", values[names[5]], "distribution"),
+        metric(names[6], "sigma per pixel", values[names[6]], "distribution"),
+        metric(names[7], "", values[names[7]], "correlation"),
+        metric("amplitude of the static part", "", amplitude, "beam", two_sided=True),
+    ]
+    metrics[3]["threshold"] = float(threshold)
+    # the amplitude of the static part is the intensity of the beam, not a signal
+    metrics[-1]["found"] = np.zeros(frames, dtype=bool)
 
+    strongest = int(np.argmax(peak))
     return {
         "metrics": metrics,
-        "sizes": np.array(sizes),
+        "track_row": track_row,
+        "track_column": track_column,
+        "usual_row": float(usual_row),
+        "usual_column": float(usual_column),
+        "row": row,
+        "column": column,
+        "area_row": area_row,
+        "area_column": area_column,
         "peak": peak,
-        "chance": chance,
-        "threshold": threshold,
-        "row": rows + row0,
-        "column": columns + column0,
-        "best": int(best),
-        "strongest": int(strongest),
-        "strongest_frame": _local_significance(normalised(strongest), sizes[best]),
-        "max_frame": max_frames[best],
-        "mean_frame": mean_boxes[best],
-        "mean_peak": np.array([boxes.max() for boxes in mean_boxes]),
-        "mean_row": mean_rows + row0,
-        "mean_column": mean_columns + column0,
-        "reference": "dark" if darks is not None else "scan",
-        "dark_frames": 0 if darks is None else len(darks),
-        "background_mean": mean,
-        "background_sigma": sigma,
+        "threshold": float(threshold),
+        "static": static,
+        "amplitude": amplitude,
+        "highest": stack.max(axis=0),
+        "along_rows": stack.max(axis=2),
+        "along_columns": stack.max(axis=1),
+        "strongest": strongest,
+        "strongest_frame": stack[strongest].copy(),
     }
 
 
-def signal_figure(x, xlabel, signal, roi, path, suptitle=None):
+def signal_figure(x, xlabel, signal, found, extent, path, suptitle=None):
     """Write the search for signal in the frames of a scan to a png file, see frame_signal().
 
     Args:
         x (:obj:`numpy.ndarray`): The motor position (or the number) of each frame.
         xlabel (:obj:`str`): The label of x.
-        signal (:obj:`dict`): The output of frame_signal().
-        roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
+        signal (:obj:`dict`): The output of frame_signal(), with the places in detector
+            pixels.
+        found (:obj:`numpy.ndarray`): True for the frames to mark in the track.
+        extent (:obj:`tuple`): The detector columns and rows that the images cover,
+            (column_min, column_max, row_max, row_min).
         path (:obj:`str`): The png file to write.
         suptitle (:obj:`str`): Title of the figure.
     """
-    sizes, best, strongest = signal["sizes"], signal["best"], signal["strongest"]
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.8))
+    fig, axes = plt.subplots(3, 2, figsize=(13, 13))
+    best = signal["strongest"]
 
-    ax = axes[0, 0]
-    for s, size in enumerate(sizes):
-        (line,) = ax.plot(
-            x, signal["peak"][s], "o-", markersize=3, linewidth=1, label=f"{size} x {size} pixels"
+    # the track of the maximum of the smoothed frames
+    for ax, key, usual, name in [
+        (axes[0, 0], "track_row", "usual_row", "row"),
+        (axes[0, 1], "track_column", "usual_column", "column"),
+    ]:
+        ax.axhline(signal[usual], color="0.6", linewidth=0.8)
+        ax.plot(x, signal[key], "o-", color="tab:blue", markersize=3, linewidth=0.8)
+        ax.plot(x[found], signal[key][found], "o", color="tab:red", markersize=6)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(f"detector {name}")
+        ax.set_title(f"{name} of the maximum of each smoothed frame")
+        ax.ticklabel_format(axis="x", useOffset=False)
+
+    # the significance over the scan and over one direction of the detector
+    step = (x[-1] - x[0]) / max(len(x) - 1, 1) or 1.0
+    for ax, key, name, limits in [
+        (axes[1, 0], "along_rows", "row", (extent[3], extent[2])),
+        (axes[1, 1], "along_columns", "column", (extent[0], extent[1])),
+    ]:
+        image = signal[key].T
+        im = ax.imshow(
+            image,
+            cmap="magma",
+            vmin=2,
+            vmax=max(np.percentile(image, 99.9), 5),
+            aspect="auto",
+            origin="lower",
+            extent=(x[0] - step / 2, x[-1] + step / 2, *limits),
+            interpolation="nearest",
         )
-        ax.axhline(signal["threshold"][s], color=line.get_color(), linestyle="--", linewidth=1)
-        found = signal["peak"][s] > signal["threshold"][s]
-        ax.plot(x[found], signal["peak"][s][found], "o", markersize=9, mfc="none", color="k")
-    ax.plot([], [], "--", color="0.4", linewidth=1, label="threshold")
-    ax.plot([], [], "o", markersize=9, mfc="none", color="k", label="signal")
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("highest box of the frame (sigma)")
-    ax.set_title("local significance of each frame")
-    ax.ticklabel_format(axis="x", useOffset=False)
-    ax.legend(loc="best", frameon=False, title="box size", fontsize=8)
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="sigma")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(f"detector {name}")
+        other = "columns" if name == "row" else "rows"
+        ax.set_title(f"highest significance over the {other}, static part removed")
+        ax.ticklabel_format(axis="x", useOffset=False)
 
-    rows, columns = signal["max_frame"].shape
-    row0, column0 = (roi[0], roi[2]) if roi else (0, 0)
-    extent = (column0 - 0.5, column0 + columns - 0.5, row0 + rows - 0.5, row0 - 0.5)
-    size = sizes[best]
-    spot = (signal["column"][best, strongest], signal["row"][best, strongest])
+    spot = (signal["column"][best], signal["row"][best])
     images = [
-        (axes[0, 1], signal["max_frame"], "highest of all the frames", None),
-        (
-            axes[1, 0],
-            signal["strongest_frame"],
-            f"strongest frame ({xlabel} = {x[strongest]:.6g})",
-            spot,
-        ),
-        (axes[1, 1], signal["mean_frame"], "mean of all the frames", None),
+        (axes[2, 0], signal["highest"], "highest significance of all the frames", None),
+        (axes[2, 1], signal["strongest_frame"], f"{xlabel} = {x[best]:.6g}", spot),
     ]
     for ax, image, title, mark in images:
-        vmax = max(np.max(image), 6.0)
         im = ax.imshow(
-            image, cmap="magma", vmin=0, vmax=vmax, extent=extent, interpolation="nearest"
+            image,
+            cmap="magma",
+            vmin=0,
+            vmax=max(np.max(image), 5),
+            extent=extent,
+            interpolation="nearest",
         )
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="sigma")
         if mark is not None:
             ax.plot(*mark, "o", markersize=18, mfc="none", color="cyan")
-        ax.set_title(f"{title}, {size} x {size} pixel boxes", fontsize=10)
+        ax.set_title(title)
         ax.set_xlabel("detector column")
         ax.set_ylabel("detector row")
     if suptitle:
         fig.suptitle(suptitle)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")
+
+
+def frames_figure(x, xlabel, stack, strongest, extent, path, suptitle=None, panels=12):
+    """Write the significance images of the frames around the strongest frame to a png file.
+
+    Args:
+        x (:obj:`numpy.ndarray`): The motor position (or the number) of each frame.
+        xlabel (:obj:`str`): The label of x.
+        stack (:obj:`numpy.ndarray`): The significance of each frame, see frame_signal().
+        strongest (:obj:`int`): The index of the frame to centre on.
+        extent (:obj:`tuple`): The detector columns and rows that the images cover.
+        path (:obj:`str`): The png file to write.
+        suptitle (:obj:`str`): Title of the figure.
+        panels (:obj:`int`): The number of frames to draw.
+    """
+    first = int(np.clip(strongest - panels // 2, 0, max(len(stack) - panels, 0)))
+    frames = range(first, min(first + panels, len(stack)))
+    columns = min(4, len(frames))
+    rows = int(np.ceil(len(frames) / columns))
+    fig, axes = plt.subplots(rows, columns, figsize=(4.6 * columns, 3.7 * rows), squeeze=False)
+    for ax in axes.ravel():
+        ax.set_visible(False)
+    for ax, i in zip(axes.ravel(), frames):
+        ax.set_visible(True)
+        im = ax.imshow(
+            stack[i], cmap="magma", vmin=-2, vmax=8, extent=extent, interpolation="nearest"
+        )
+        ax.set_title(f"{xlabel} = {x[i]:.6g}", fontsize=10)
+        ax.tick_params(labelsize=7)
+    fig.colorbar(im, ax=axes, fraction=0.02, pad=0.01, label="sigma")
+    if suptitle:
+        fig.suptitle(suptitle)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
     log(f"saved {path}")
 
@@ -1049,7 +1108,7 @@ def metrics_figure(x, xlabel, metrics, detection, path, suptitle=None):
     """
     columns = 3
     rows = int(np.ceil((len(metrics) + 1) / columns))
-    fig, axes = plt.subplots(rows, columns, figsize=(15, 2.7 * rows), sharex=True, squeeze=False)
+    fig, axes = plt.subplots(rows, columns, figsize=(15, 2.7 * rows), squeeze=False)
     axes = axes.ravel()
     for ax, metric in zip(axes, metrics):
         values, found = metric["values"], metric["found"]
@@ -1057,7 +1116,7 @@ def metrics_figure(x, xlabel, metrics, detection, path, suptitle=None):
         median, sigma = np.median(finite), _robust_sigma(finite)
         if "threshold" in metric:
             ax.axhline(metric["threshold"], color="0.4", linestyle="--", linewidth=1)
-        else:
+        elif not metric["low"]:
             low = median - detection * sigma if metric["two_sided"] else median
             ax.axhspan(low, median + detection * sigma, color="0.9")
         ax.axhline(median, color="0.6", linewidth=0.8)
@@ -1065,18 +1124,15 @@ def metrics_figure(x, xlabel, metrics, detection, path, suptitle=None):
         ax.plot(x[found], values[found], "o", color="tab:red", markersize=5)
         unit = f" ({metric['unit']})" if metric["unit"] else ""
         ax.set_title(metric["name"] + unit, fontsize=9)
+        ax.set_xlabel(xlabel, fontsize=8)
         ax.ticklabel_format(axis="x", useOffset=False)
     ax = axes[len(metrics)]
     count = np.sum([metric["found"] for metric in metrics], axis=0)
     ax.bar(x, count, width=np.ptp(x) / len(x), color="tab:red")
     ax.set_title("number of metrics that the frame stands out in", fontsize=9)
+    ax.set_xlabel(xlabel, fontsize=8)
     for ax in axes[len(metrics) + 1 :]:
         ax.set_visible(False)
-    for ax in axes[-columns:]:
-        ax.set_xlabel(xlabel)
-    for ax in axes[len(metrics) + 1 - columns : len(metrics) + 1]:
-        ax.set_xlabel(xlabel)
-        ax.tick_params(labelbottom=True)
     if suptitle:
         fig.suptitle(suptitle)
     fig.tight_layout()

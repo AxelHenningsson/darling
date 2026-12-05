@@ -711,9 +711,9 @@ class APS20ID(object):
             with h5py.File(h5file, "r") as h5f:
                 n = h5f[self.DATA_NAME].shape[0]
                 frames_per_file.append(n)
-                theta.append(self._get_theta(h5f, n))
                 candidates = self._get_candidates(h5f, motor_names)
                 readbacks.append(self._get_readbacks(h5f, n, candidates))
+                theta.append(self._get_theta(h5f, n, readbacks[-1]))
                 sensors.append(self._get_sensor_data(h5f))
         number_of_frames = int(np.sum(frames_per_file))
 
@@ -806,15 +806,36 @@ class APS20ID(object):
 
         return scan_params, sensors
 
-    def _get_theta(self, h5f, number_of_frames):
-        """The nominal positions of the fly-scanned motor, one per frame, or None if not stored."""
+    def _get_theta(self, h5f, number_of_frames, readbacks=None):
+        """The nominal positions of the fly-scanned motor, one per frame, or None if not stored.
+
+        When fewer positions than frames are stored, either the scan is repeated (e.g at each
+        step of a second motor) or several frames are taken at each position before the motor
+        moves on. The motor readbacks tell which of the two it is.
+        """
         if self.THETA_NAME not in h5f:
             return None
         theta = h5f[self.THETA_NAME][()].astype(np.float64).ravel()
         if theta.size == 0 or number_of_frames % theta.size != 0:
             return None
-        # a fly scan that is repeated at each step of a second motor.
-        return np.tile(theta, number_of_frames // theta.size)
+        repeats = number_of_frames // theta.size
+        tiled, repeated = np.tile(theta, repeats), np.repeat(theta, repeats)
+        if repeats == 1 or np.ptp(theta) == 0 or not readbacks:
+            return tiled
+
+        def agreement(candidate):
+            # how well the readback of any of the motors follows these positions
+            best = 0.0
+            for values in readbacks.values():
+                values = np.asarray(values, dtype=np.float64).ravel()
+                if values.size != number_of_frames or not np.ptp(values) > 0:
+                    continue
+                correlation = abs(np.corrcoef(candidate, values)[0, 1])
+                if np.isfinite(correlation):
+                    best = max(best, correlation)
+            return best
+
+        return repeated if agreement(repeated) > agreement(tiled) else tiled
 
     def _as_short_names(self, motor_names):
         """Translate motor names that are given as mapped h5 paths to their short names."""

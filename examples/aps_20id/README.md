@@ -230,74 +230,66 @@ which ones. It writes `<name>_resolution.png`, `<name>_resolution.h5` and
 
 ## Is there any signal? (`frame_signal.py`)
 
-For a scan where it is not clear that anything diffracts (e.g a rocking scan over a weak
-reflection), and where the signal may be small and only there in a few frames. Set `DATA_DIR`
-and `SCAN_IDS` as for `rocking.py` and run it. Nothing is thresholded. The background is
-subtracted from each frame and the frame is divided by the noise of each pixel. The frame is
-then searched with small boxes (`BOX_SIZES`, 2, 6 and 20 pixels wide): the sum over a box
-adds up a signal that is spread over the box while the noise averages out, so a spot that is
-too weak to see in the single pixels still shows. The highest box of a frame, in units of the
-noise of the boxes of that frame, is the local significance of the frame.
+For a scan where it is not clear that anything diffracts, e.g a scan of samRz or samRx over a
+weak reflection of a grain: a few counts of signal on a few counts of noise, but spread over
+many pixels. Set `DATA_DIR` and `SCAN_IDS` as for `rocking.py` and run it. Nothing is
+thresholded. Each frame is cleaned:
 
-Noise alone also has a highest box, about 5 to 6 sigma on a large detector. The threshold is
-therefore set from the frames of the scan itself, such that a scan of only noise is reported
-as signal with a probability of `FALSE_ALARM` (1 %). The log and `<name>_signal.txt` give, for
-each box size, the strongest frame, where it is on the detector and the chance that noise
-gives a box this high somewhere in the scan:
+1. the mean dark frame is subtracted (`BACKGROUND`)
+2. single hot readouts are taken out with a median filter (`MEDIAN`)
+3. the median of each detector row is subtracted (`STRIPES`). The rows of the gh2 camera shift
+   up and down together from frame to frame, which gives horizontal stripes that are much
+   stronger than a weak signal.
+4. the frame is binned (`BINNING`) and smoothed with a Gaussian (`SMOOTH`), which takes away
+   the noise of the single pixels and keeps what is larger
 
-```
-boxes of 6 x 6 pixels
-  highest box of a frame, median of the frames   4.02 sigma
-  threshold for signal                           7.09 sigma
-  strongest frame                                9.72 sigma at samRx = 0.365274, row 62, column 203 (chance that this is noise: 1.2e-06)
-  frames with signal                             2
-SIGNAL in 2 of the 150 frames, samRx = 0.364275 to 0.365274
-```
+Then the part that is the same in all the frames (the median frame of the scan) is subtracted
+and the rest is divided by the noise, which is measured as the scatter of each pixel over the
+scan. The result is the significance of each frame in units of sigma: what changes over the
+scan, compared to the noise.
 
-`<name>_signal.png` shows the highest box of each frame over the scan with the thresholds,
-and three images of the box sums: the highest of all the frames (where on the detector
-anything happened during the scan), the strongest frame and the mean of all the frames.
-`<name>_signal.txt` lists the highest box and its place for every frame.
+It writes to `OUT_DIR`:
 
-### More metrics
+| File | What it shows |
+|---|---|
+| `<name>_frames.png` | the significance images of the 12 frames around the strongest one. Look at this first: a reflection is a patch that comes, moves over the detector and goes. |
+| `<name>_metrics.png` | each metric over the scan, with the frames that stand out in red |
+| `<name>_signal.png` | the place of the maximum of each smoothed frame, the significance against the scan and the detector row (column), the highest significance of all the frames |
+| `<name>_signal.txt` | the summary and the values of each frame |
+| `<name>_signal.h5` | the metrics and the images |
 
-Next to the highest box, other metrics are made for each frame and drawn over the scan in
-`<name>_metrics.png`, one panel each. A frame stands out in a metric (red) when it is more
-than `DETECTION` (5) times the scatter between the frames away from the median frame. The
-log lists the frames that stand out and in which metrics. One metric in one frame can be
-chance, several metrics in the same frame or in neighbouring frames are reported as signal.
+### Metrics
+
+A frame stands out in a metric when it is more than `DETECTION` (5) times the scatter between
+the frames away from the median frame. Metrics of the same kind count once. Frames that stand
+out in several kinds of metrics, or next to each other, are reported as signal.
 
 | Metric | What it finds |
 |---|---|
-| highest box (each box size) | a small spot, see above |
-| distance of the highest box | the highest box sits at the same place in most frames and jumps away in a few: something else was stronger there |
-| summed intensity | a signal spread over a large part of the detector |
-| area above 3 sigma | a larger bright area than in the other frames (`PIXEL_SNR`), in the frame smoothed with the middle box size |
-| spread and skewness of the smoothed frame | a weak signal in a part of the frame widens the distribution of its values and gives it a tail |
-| centroid along the rows / columns | where the intensity sits on the detector, a weak signal away from the centre pulls it to its side |
+| area above 3 sigma | the number of pixels above `LEVEL`. For a weak and wide signal this and the next two are by far the best. |
+| largest connected area | the largest patch of pixels above `LEVEL` that hang together |
+| intensity of the largest connected area | the summed significance of that patch. Its centre is given in the log for the frames that stand out, to follow a signal that moves. |
+| spread and skewness of the frame | a signal in a part of the frame widens the distribution of its values and gives it a tail |
+| gradient of the frame | a signal adds edges |
+| most significant pixel | its value, and how far it moves to the next frame (in noise it is anywhere, a signal keeps it in place) |
+| place of the maximum | of the smoothed frame as it is, with the static part. Useful when the static part has a clear maximum that a signal can beat. |
 | correlation with the frame before | noise is not alike in two frames, a signal that stays is |
 
-`REMOVE_STATIC = True` (the default) subtracts the mean of all the frames of the scan from
-each frame before the metrics are made. What is the same in all the frames (pixels that the
-dark frames do not describe, a background that comes with the beam) then no longer wins the
-highest box in every frame, and a weaker signal that is only there in a few frames can show.
-Set it to False to see the frames as they are: the highest box then stays at the static spot
-and the distance metric shows the frames where it leaves it.
+### Settings
 
-Summing over a box is the same as smoothing the frame, the noise of the single pixels
-averages out. Set `BOX_SIZES` around the size of the signal that is expected, e.g
-`(6, 12, 24)` for a signal of some 10 pixels. The middle size is also used to smooth the
-frame for the area, spread, skewness and correlation metrics.
+- `SMOOTH` matters most. With one frame at each motor position the weak reflections of the
+  grains (a patch of some hundred pixels) need 20 to 40 pixels, with 10 frames at each
+  position 10 is enough and gives a sharper image.
+- `FRAMES = 3` averages neighbouring frames of the scan, for a signal that stays over
+  several steps.
+- `LEVEL = 4` counts less noise in the area metrics.
+- `STRIPES = False` when the signal fills more than half of the width of the detector, the
+  row medians would then take it away.
+- `COMPONENTS` removes the strongest patterns that change over the scan (principal
+  components) after the static part, for a background that changes shape. Start with 0.
 
-### Notes
+### Several frames at each position
 
-- A real signal stays at the same row and column in the frames next to each other, and it
-  shows as a spot in the image of the highest of all the frames.
-- `FRAMES = 3` (or 5, ...) sums the neighbouring frames before the search. Use it when the
-  signal is expected to stay over several steps of the scan, it then shows much better.
-- `BACKGROUND = "scan"` takes the background of each pixel as its median over the scan, for
-  scans without dark files (e.g the lambda detector). It also removes a background that comes
-  with the beam, but a signal that is there in more than half of the frames is removed too.
-- Something that is there in all the frames shows in the image of the mean of all the frames
-  (with `BACKGROUND = "dark"`), its highest box is given in the log.
-- A `ROI` makes the search faster and lowers the threshold a little, but it is not needed.
+When several frames are taken at each motor position, they are summed by the reader (see
+above) and the log says `summed 10 frames at each motor position`. Check that this number is
+what was collected.

@@ -1,46 +1,48 @@
 """Is there any signal above the noise in the frames of a scan?
 
 For scans where it is not clear that anything diffracts, e.g a rocking scan (samRx) over a
-weak reflection, where the signal may be small and only there in a few frames. The frames
-are not thresholded. Each frame has its background subtracted and is then searched with
-small boxes: the frame is summed over a box of a few pixels around each pixel, which adds up
-a signal that is spread over the box while the noise averages out. The highest box of a
-frame, in units of the noise of the boxes, is the local significance of the frame.
+weak reflection, where the signal is a few counts on a noise of a few counts but much larger
+than a single pixel. Nothing is thresholded. Each frame has the dark subtracted, single hot
+readouts are taken out with a median filter, the offsets of the detector rows are removed
+(STRIPES) and the frame is binned and smoothed with a Gaussian (SMOOTH), which takes away the
+noise of the single pixels and keeps what is larger.
 
-Pure noise also has a highest box (about 5 to 6 sigma on a large detector), so the frames
-are compared to each other: a frame holds signal when its highest box is above what noise
-reaches in the scan (the threshold is set from the frames of the scan, so that a scan of only
-noise gives a signal with a probability of FALSE_ALARM). A real signal also stays at the same
-place on the detector in the frames next to it, the place is given for each frame.
+Two things are then looked at over the scan.
 
-Next to the highest box, a number of other metrics are made for each frame. Each of them is
-compared between the frames: a frame stands out in a metric when it is more than DETECTION
-times the scatter between the frames away from the median frame. One metric that stands out in
-one frame can be chance, several metrics in the same or in neighbouring frames are not.
+The track: the place (row and column) of the maximum of each smoothed frame as it is. Without
+signal the maximum sits where the background is highest and scatters around that place. In
+the frames where it moves away, something else is higher than the background.
 
-    highest box            see above, for each box size
-    distance of the        how far the highest box of the frame is from where it is in most
-    highest box            frames. When the highest box sits at the same place in most frames
-                           (a detector artefact or a background) and jumps away in a few,
-                           something else was stronger in these.
-    summed intensity       the frame summed over the detector, for a signal that is spread
-                           over a large part of the detector
-    area above 3 sigma     the number of pixels above PIXEL_SNR times the noise, in the
-                           frame smoothed with the middle one of the BOX_SIZES
-    spread, skewness       of the values of the smoothed frame. A weak signal in a part of
-                           the frame makes the distribution wider and gives it a tail.
-    centroid               along the rows and along the columns: where the intensity of the
-                           frame sits on the detector. A weak signal away from the centre
-                           pulls it to its side, also when it is spread over many pixels.
-    correlation with the   how alike the frame is to the frame before it (in the box sums).
-    frame before           Noise is not alike between two frames, a signal that stays is.
+The significance: the part that is the same in all the frames (the median frame of the scan,
+scaled to each frame since the beam changes in intensity) is subtracted, and what is left is
+divided by the noise of each pixel, which is measured as the scatter of that pixel over the
+scan. This shows what changes over the scan, in units of the noise. It is drawn against the
+scan and the detector row (and column), where a signal that stays over some frames at the
+same place shows as a streak, and these metrics are made of it for each frame:
+
+    most significant pixel   its value, with a threshold from the frames of the scan
+    distance to the next     how far the most significant pixel moves between neighbouring
+    frame                    frames. In noise it is anywhere, a signal keeps it in place.
+    area above 3 sigma       the number of pixels above LEVEL. This and the next two are
+                             the ones that show a weak, wide signal best.
+    largest connected area   the largest patch of pixels above LEVEL that hang together,
+                             and the intensity (summed significance) of that patch
+    spread, skewness         of the values of the frame. A signal in a part of the frame
+                             makes the distribution wider and gives it a tail.
+    gradient                 how steep the frame is on average, a signal adds edges
+    correlation with the     how alike the frame is to the frame before it. Noise is not
+    frame before             alike between two frames, a signal that stays is.
+
+A frame stands out in a metric when it is more than DETECTION times the scatter between the
+frames away from the median frame. One metric in one frame can be chance, several metrics in
+the same frame or in neighbouring frames are not.
 
 For each scan it writes to OUT_DIR:
 
-    <sample>_<scan>_signal.png   the local significance of each frame and where it is on
-                                 the detector
+    <sample>_<scan>_signal.png   the track, the significance over the scan and the detector
+    <sample>_<scan>_frames.png   the significance images of the frames around the strongest
     <sample>_<scan>_metrics.png  all the metrics over the scan
-    <sample>_<scan>_signal.h5    the curves, the images and the background
+    <sample>_<scan>_signal.h5    the track, the metrics and the images
     <sample>_<scan>_signal.txt   the summary and the values of each frame
 """
 
@@ -73,49 +75,54 @@ MOTORS = None
 # from the motor positions.
 FRAMES_PER_POSITION = None
 
-# detector region to search, (row_min, row_max, column_min, column_max). None uses all of it.
+# detector region to use, (row_min, row_max, column_min, column_max). None uses all of it.
 ROI = None
 
-# where the background and the noise of each pixel are taken from:
-#   "dark"  the dark frames in the dark_before / dark_after files of the scan
-#   "scan"  the scan itself: the background of a pixel is its median over the scan. This
-#           also removes a background that comes with the beam, but needs signal in less
-#           than half of the frames (a signal that is there in all the frames is removed).
-#   "auto"  "dark" when the scan has dark frames, else "scan"
+# "dark" subtracts the mean of the dark frames of the scan, "none" subtracts nothing, "auto"
+# is "dark" when the scan has dark files
 BACKGROUND = "auto"
 
-# the side lengths (pixels) of the boxes that the frames are searched with. Summing over a
-# box is the same as smoothing the frame: the noise of the single pixels averages out. A
-# signal shows best in a box of its own size, so set these around the size that is expected.
-# The middle size is also used to smooth the frame for the area, spread, skewness and
-# correlation metrics.
-BOX_SIZES = (2, 6, 20)
+# size (detector pixels) of the median filter that takes out single hot readouts. 0 for none.
+MEDIAN = 3
 
-# number of neighbouring frames that are summed before the search (an odd number). A signal
-# that stays over several steps of the scan shows better when this is about the number of
-# steps that it stays for, a signal in a single frame shows best with 1.
+# sigma (detector pixels) of the Gaussian that the frames are smoothed with. A larger value
+# takes away more noise, but also a signal that is smaller than it. For the weak reflections
+# of the grains (a patch of some hundred pixels) 20 to 40 is needed when one frame is taken
+# at each motor position, 10 is enough with 10 frames at each position.
+SMOOTH = 30.0
+
+# subtract the median of each detector row from the row. The rows of the gh2 camera shift up
+# and down together from frame to frame, these stripes are much stronger than a weak signal.
+# Set it to False when the signal fills more than half of the width of the detector.
+STRIPES = True
+
+# the frames are binned by this many pixels in each direction before they are smoothed, to
+# keep all the frames in memory. Keep it well below SMOOTH.
+BINNING = 4
+
+# number of neighbouring frames that are averaged (an odd number). A signal that stays over
+# several steps of the scan shows better when this is about that number of steps.
 FRAMES = 1
 
-# subtract the mean of all the frames of the scan from each frame. What is the same in all
-# the frames (pixels that the dark frames do not describe, a background that comes with the
-# beam) then does not count, only what changes over the scan. A signal that is there in all
-# the frames is removed too, it shows in the image of the mean of all the frames.
-REMOVE_STATIC = True
+# the static part is scaled to each frame before it is subtracted, for a beam that changes
+# in intensity over the scan. False subtracts it as it is.
+SCALE_STATIC = True
+
+# number of principal components of the frames to remove after the static part, for
+# patterns that come and go over the scan (e.g a background that changes shape). Start with 0:
+# a signal that is there in many frames can be removed as well.
+COMPONENTS = 0
 
 # a frame stands out in a metric when it is this many times the scatter between the frames
 # away from the median frame
 DETECTION = 5.0
 
-# the threshold (in units of the noise) of the metric that measures the bright area
-PIXEL_SNR = 3.0
+# the significance above which a pixel counts as bright, for the area metrics
+LEVEL = 3.0
 
-# the probability that a scan of only noise is reported to hold signal. The threshold for the
-# highest box of a frame is set from this and from the frames of the scan.
+# the probability that a scan of only noise is reported to hold signal, for the metrics with
+# a threshold from the statistics of noise
 FALSE_ALARM = 0.01
-
-# a single pixel counts for at most this many times its noise, so that one hot readout (e.g
-# a cosmic ray) does not make a box significant
-PIXEL_CLIP = 5.0
 
 # =============================================================================================
 
@@ -126,102 +133,100 @@ for scan_id in SCAN_IDS:
     pipeline.log(f"=== {name} ===")
 
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, None, FRAMES_PER_POSITION)
+    stack = pipeline.smoothed_frames(dset, BACKGROUND, ROI, BINNING, SMOOTH, MEDIAN, STRIPES)
     signal = pipeline.frame_signal(
-        dset,
-        BACKGROUND,
-        ROI,
-        BOX_SIZES,
-        PIXEL_CLIP,
-        FALSE_ALARM,
-        FRAMES,
-        REMOVE_STATIC,
-        DETECTION,
-        PIXEL_SNR,
+        stack, FRAMES, SCALE_STATIC, COMPONENTS, DETECTION, FALSE_ALARM, LEVEL
     )
     metrics = signal.pop("metrics")
 
-    frames = signal["peak"].shape[1]
+    frames = len(stack)
     if dset.motors.shape[0] == 1:
         x, xlabel = dset.motors[0].ravel(), pipeline.motor_label(dset, 0)
     else:
         x, xlabel = np.arange(frames), "frame number"
 
-    found = signal["peak"] > signal["threshold"][:, None]
+    # places and distances in detector pixels
+    row0, column0 = (ROI[0], ROI[2]) if ROI else (0, 0)
+    for key in ("track_row", "row", "usual_row", "area_row"):
+        signal[key] = (signal[key] + 0.5) * BINNING - 0.5 + row0
+    for key in ("track_column", "column", "usual_column", "area_column"):
+        signal[key] = (signal[key] + 0.5) * BINNING - 0.5 + column0
+    for metric in metrics:
+        if metric["unit"] == "pixels" and "area" not in metric["name"]:
+            metric["values"] = metric["values"] * BINNING
+    metrics[1]["values"], metrics[2]["values"] = signal["track_row"], signal["track_column"]
+    rows, columns = stack.shape[1] * BINNING, stack.shape[2] * BINNING
+    extent = (column0 - 0.5, column0 + columns - 0.5, row0 + rows - 0.5, row0 - 0.5)
+
+    away = metrics[0]["found"]
     lines = [
         f"{name}: {frames} frames of {dset.data.shape[0]} x {dset.data.shape[1]} pixels, "
-        f"background from the {signal['reference']}"
+        f"smoothed with {SMOOTH:g} pixels",
+        f"  the maximum of the smoothed frame is usually at row {signal['usual_row']:.0f}, "
+        f"column {signal['usual_column']:.0f} (median distance from there "
+        f"{np.median(metrics[0]['values']):.0f} pixels)",
+        f"  it is far from there in {away.sum()} frames"
+        + (f": {xlabel} = " + ", ".join(f"{v:.6g}" for v in x[away]) if away.any() else ""),
+        f"  metrics: frames more than {DETECTION:g} times the scatter from the median",
     ]
-    for s, size in enumerate(BOX_SIZES):
-        i = int(np.argmax(signal["peak"][s]))
-        peak, row, column = signal["peak"][s, i], signal["row"][s, i], signal["column"][s, i]
-        lines += [
-            f"  boxes of {size} x {size} pixels",
-            f"    highest box of a frame, median of the frames   "
-            f"{np.median(signal['peak'][s]):.2f} sigma",
-            f"    threshold for signal                           "
-            f"{signal['threshold'][s]:.2f} sigma",
-            f"    strongest frame                                {peak:.2f} sigma at "
-            f"{xlabel} = {x[i]:.6g}, row {row}, column {column}"
-            f" (chance that this is noise: {signal['chance'][s, i]:.2g})",
-            f"    frames with signal                             {found[s].sum()}",
-            f"    mean of all the frames                         "
-            f"{signal['mean_peak'][s]:.2f} sigma "
-            f"at row {signal['mean_row'][s]}, column {signal['mean_column'][s]}",
-        ]
-
-    # all the metrics: the frame that stands out most and the number of frames that stand out
-    lines.append(f"  metrics: frames more than {DETECTION:g} times the scatter from the median")
     for metric in metrics:
         deviation = metric["deviation"]
-        i = int(np.argmax(np.abs(deviation) if metric["two_sided"] else deviation))
+        signed = np.abs(deviation) if metric["two_sided"] else deviation
+        i = int(np.argmin(deviation) if metric["low"] else np.argmax(signed))
         lines.append(
-            f"    {metric['name']:<46} {metric['found'].sum():3d} frames, strongest "
+            f"    {metric['name']:<58} {metric['found'].sum():3d} frames, strongest "
             f"{deviation[i]:+6.1f} at {xlabel} = {x[i]:.6g}"
         )
 
-    # the frames that stand out, and in how many of the metrics
-    count = np.sum([metric["found"] for metric in metrics], axis=0)
+    # the frames that stand out, and in how many groups of metrics (the metrics of one group
+    # measure the same thing in different ways)
+    groups = sorted({metric["group"] for metric in metrics})
+    count = np.zeros(frames, dtype=int)
+    for group in groups:
+        count += np.any([m["found"] for m in metrics if m["group"] == group], axis=0)
     for i in np.flatnonzero(count):
         which = "; ".join(metric["name"] for metric in metrics if metric["found"][i])
-        lines.append(f"  {xlabel} = {x[i]:.6g}: stands out in {count[i]} metric(s): {which}")
-    box = found.any(axis=0)
+        lines.append(
+            f"  {xlabel} = {x[i]:.6g}: {which}. Largest area centred at row "
+            f"{signal['area_row'][i]:.0f}, column {signal['area_column'][i]:.0f}"
+        )
     several = count >= 2
     # neighbouring frames that each stand out in something
-    neighbours = (count[1:] > 0) & (count[:-1] > 0)
-    if box.any() or several.any() or neighbours.any():
-        frames_found = box | several
-        frames_found[1:] |= neighbours
-        frames_found[:-1] |= neighbours
+    # (frames that share no frame when neighbouring frames are averaged)
+    neighbours = (count[FRAMES:] > 0) & (count[:-FRAMES] > 0)
+    if several.any() or neighbours.any():
+        frames_found = several.copy()
+        frames_found[FRAMES:] |= neighbours
+        frames_found[:-FRAMES] |= neighbours
         lines.append(
             f"  SIGNAL in {frames_found.sum()} of the {frames} frames, {xlabel} = "
             f"{x[frames_found].min():.6g} to {x[frames_found].max():.6g}"
         )
     elif count.any():
         lines.append(
-            f"  POSSIBLE SIGNAL: {np.count_nonzero(count)} frame(s) stand out in one metric, "
-            "with no neighbour that stands out. This can be chance."
+            f"  POSSIBLE SIGNAL: {np.count_nonzero(count)} frame(s) stand out in one kind of "
+            "metric, with no neighbour that stands out. This can be chance."
         )
     else:
         lines.append("  NO SIGNAL: no frame stands out in any metric")
     for line in lines:
         pipeline.log(line)
 
-    # save the summary (.txt), the curves and images (.h5) and a figure (.png)
+    # save the summary (.txt), the curves and images (.h5) and the figures (.png)
     base = os.path.join(OUT_DIR, name + "_signal")
     with open(base + ".txt", "w") as f:
         f.write("\n".join(lines) + "\n\n")
-        for s, size in enumerate(BOX_SIZES):
-            f.write(f"# boxes of {size} x {size} pixels\n")
-            f.write(f"# {xlabel}, highest box (sigma), chance that it is noise, row, column\n")
-            columns = ("peak", "chance", "row", "column")
-            for row in zip(x, *(signal[key][s] for key in columns)):
-                f.write("{:.6f} {:.3f} {:.2g} {} {}\n".format(*row))
-        f.write("# the deviation of each frame from the median frame, for the metrics:\n")
+        f.write(f"# column 1: {xlabel}\n")
+        f.write("# columns 2 to 5: row and column of the maximum of the smoothed frame, row\n")
+        f.write("#   and column of the most significant pixel\n")
+        f.write("# then the deviation of each frame from the median frame, for the metrics:\n")
         for number, metric in enumerate(metrics):
-            f.write(f"#   column {number + 2}: {metric['name']}\n")
+            f.write(f"#   column {number + 6}: {metric['name']}\n")
+        places = ("track_row", "track_column", "row", "column")
         for i in range(frames):
+            where = " ".join(f"{signal[key][i]:.0f}" for key in places)
             values = " ".join(f"{metric['deviation'][i]:.2f}" for metric in metrics)
-            f.write(f"{x[i]:.6f} {values}\n")
+            f.write(f"{x[i]:.6f} {where} {values}\n")
     with h5py.File(base + ".h5", "w") as f:
         for key, value in signal.items():
             f[key] = value
@@ -238,9 +243,19 @@ for scan_id in SCAN_IDS:
         x,
         xlabel,
         signal,
-        ROI,
+        away,
+        extent,
         base + ".png",
         suptitle=f"{name}: {dset.scan_params['scan_command']}",
+    )
+    pipeline.frames_figure(
+        x,
+        xlabel,
+        stack,
+        signal["strongest"] if not count.any() else int(np.argmax(count)),
+        extent,
+        os.path.join(OUT_DIR, name + "_frames.png"),
+        suptitle=f"{name}: significance of the frames, static part removed",
     )
     pipeline.metrics_figure(
         x,

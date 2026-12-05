@@ -345,6 +345,27 @@ class TestAPSReaders(unittest.TestCase):
         with self.assertRaises(ValueError):
             reader("60-62")
 
+    def test_several_frames_per_position_with_one_theta_per_position(self):
+        # four frames are taken at each position of the scan before the motor moves on,
+        # and the nominal positions are stored once per position, not once per frame.
+        m, repeats = 12, 4
+        images = self._images(m * repeats)
+        _write_scan(
+            self._path("sample_000075.h5"),
+            images,
+            {"samRz": np.repeat(self.theta, repeats) + 0.001},
+            theta=self.theta,
+        )
+        expected = images.reshape(m, repeats, self.rows, self.cols).sum(
+            axis=1, dtype=np.uint32
+        )
+
+        reader = darling.io.reader.APSRockingScan(self.directory)
+        data, motors = reader("75")
+        self.assertEqual(reader.scan_params["frames_per_position"], repeats)
+        np.testing.assert_allclose(motors[0], self.theta, atol=1e-6)
+        np.testing.assert_array_equal(data, np.moveaxis(expected, 0, -1))
+
     def test_several_frames_per_position_in_a_file(self):
         # four frames are taken at each position of the rocking scan, in a single file
         m, repeats = 12, 4
