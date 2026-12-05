@@ -259,6 +259,38 @@ and three images of the box sums: the highest of all the frames (where on the de
 anything happened during the scan), the strongest frame and the mean of all the frames.
 `<name>_signal.txt` lists the highest box and its place for every frame.
 
+### More metrics
+
+Next to the highest box, other metrics are made for each frame and drawn over the scan in
+`<name>_metrics.png`, one panel each. A frame stands out in a metric (red) when it is more
+than `DETECTION` (5) times the scatter between the frames away from the median frame. The
+log lists the frames that stand out and in which metrics. One metric in one frame can be
+chance, several metrics in the same frame or in neighbouring frames are reported as signal.
+
+| Metric | What it finds |
+|---|---|
+| highest box (each box size) | a small spot, see above |
+| distance of the highest box | the highest box sits at the same place in most frames and jumps away in a few: something else was stronger there |
+| summed intensity | a signal spread over a large part of the detector |
+| area above 3 sigma | a larger bright area than in the other frames (`PIXEL_SNR`), in the frame smoothed with the middle box size |
+| spread and skewness of the smoothed frame | a weak signal in a part of the frame widens the distribution of its values and gives it a tail |
+| centroid along the rows / columns | where the intensity sits on the detector, a weak signal away from the centre pulls it to its side |
+| correlation with the frame before | noise is not alike in two frames, a signal that stays is |
+
+`REMOVE_STATIC = True` (the default) subtracts the mean of all the frames of the scan from
+each frame before the metrics are made. What is the same in all the frames (pixels that the
+dark frames do not describe, a background that comes with the beam) then no longer wins the
+highest box in every frame, and a weaker signal that is only there in a few frames can show.
+Set it to False to see the frames as they are: the highest box then stays at the static spot
+and the distance metric shows the frames where it leaves it.
+
+Summing over a box is the same as smoothing the frame, the noise of the single pixels
+averages out. Set `BOX_SIZES` around the size of the signal that is expected, e.g
+`(6, 12, 24)` for a signal of some 10 pixels. The middle size is also used to smooth the
+frame for the area, spread, skewness and correlation metrics.
+
+### Notes
+
 - A real signal stays at the same row and column in the frames next to each other, and it
   shows as a spot in the image of the highest of all the frames.
 - `FRAMES = 3` (or 5, ...) sums the neighbouring frames before the search. Use it when the

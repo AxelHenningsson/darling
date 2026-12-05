@@ -13,10 +13,33 @@ reaches in the scan (the threshold is set from the frames of the scan, so that a
 noise gives a signal with a probability of FALSE_ALARM). A real signal also stays at the same
 place on the detector in the frames next to it, the place is given for each frame.
 
+Next to the highest box, a number of other metrics are made for each frame. Each of them is
+compared between the frames: a frame stands out in a metric when it is more than DETECTION
+times the scatter between the frames away from the median frame. One metric that stands out in
+one frame can be chance, several metrics in the same or in neighbouring frames are not.
+
+    highest box            see above, for each box size
+    distance of the        how far the highest box of the frame is from where it is in most
+    highest box            frames. When the highest box sits at the same place in most frames
+                           (a detector artefact or a background) and jumps away in a few,
+                           something else was stronger in these.
+    summed intensity       the frame summed over the detector, for a signal that is spread
+                           over a large part of the detector
+    area above 3 sigma     the number of pixels above PIXEL_SNR times the noise, in the
+                           frame smoothed with the middle one of the BOX_SIZES
+    spread, skewness       of the values of the smoothed frame. A weak signal in a part of
+                           the frame makes the distribution wider and gives it a tail.
+    centroid               along the rows and along the columns: where the intensity of the
+                           frame sits on the detector. A weak signal away from the centre
+                           pulls it to its side, also when it is spread over many pixels.
+    correlation with the   how alike the frame is to the frame before it (in the box sums).
+    frame before           Noise is not alike between two frames, a signal that stays is.
+
 For each scan it writes to OUT_DIR:
 
     <sample>_<scan>_signal.png   the local significance of each frame and where it is on
                                  the detector
+    <sample>_<scan>_metrics.png  all the metrics over the scan
     <sample>_<scan>_signal.h5    the curves, the images and the background
     <sample>_<scan>_signal.txt   the summary and the values of each frame
 """
@@ -61,14 +84,30 @@ ROI = None
 #   "auto"  "dark" when the scan has dark frames, else "scan"
 BACKGROUND = "auto"
 
-# the side lengths (pixels) of the boxes that the frames are searched with. A signal shows
-# best in a box of its own size.
+# the side lengths (pixels) of the boxes that the frames are searched with. Summing over a
+# box is the same as smoothing the frame: the noise of the single pixels averages out. A
+# signal shows best in a box of its own size, so set these around the size that is expected.
+# The middle size is also used to smooth the frame for the area, spread, skewness and
+# correlation metrics.
 BOX_SIZES = (2, 6, 20)
 
 # number of neighbouring frames that are summed before the search (an odd number). A signal
 # that stays over several steps of the scan shows better when this is about the number of
 # steps that it stays for, a signal in a single frame shows best with 1.
 FRAMES = 1
+
+# subtract the mean of all the frames of the scan from each frame. What is the same in all
+# the frames (pixels that the dark frames do not describe, a background that comes with the
+# beam) then does not count, only what changes over the scan. A signal that is there in all
+# the frames is removed too, it shows in the image of the mean of all the frames.
+REMOVE_STATIC = True
+
+# a frame stands out in a metric when it is this many times the scatter between the frames
+# away from the median frame
+DETECTION = 5.0
+
+# the threshold (in units of the noise) of the metric that measures the bright area
+PIXEL_SNR = 3.0
 
 # the probability that a scan of only noise is reported to hold signal. The threshold for the
 # highest box of a frame is set from this and from the frames of the scan.
@@ -88,8 +127,18 @@ for scan_id in SCAN_IDS:
 
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, None, FRAMES_PER_POSITION)
     signal = pipeline.frame_signal(
-        dset, BACKGROUND, ROI, BOX_SIZES, PIXEL_CLIP, FALSE_ALARM, FRAMES
+        dset,
+        BACKGROUND,
+        ROI,
+        BOX_SIZES,
+        PIXEL_CLIP,
+        FALSE_ALARM,
+        FRAMES,
+        REMOVE_STATIC,
+        DETECTION,
+        PIXEL_SNR,
     )
+    metrics = signal.pop("metrics")
 
     frames = signal["peak"].shape[1]
     if dset.motors.shape[0] == 1:
@@ -119,14 +168,41 @@ for scan_id in SCAN_IDS:
             f"{signal['mean_peak'][s]:.2f} sigma "
             f"at row {signal['mean_row'][s]}, column {signal['mean_column'][s]}",
         ]
-    any_size = found.any(axis=0)
-    if any_size.any():
+
+    # all the metrics: the frame that stands out most and the number of frames that stand out
+    lines.append(f"  metrics: frames more than {DETECTION:g} times the scatter from the median")
+    for metric in metrics:
+        deviation = metric["deviation"]
+        i = int(np.argmax(np.abs(deviation) if metric["two_sided"] else deviation))
         lines.append(
-            f"  SIGNAL in {any_size.sum()} of the {frames} frames, {xlabel} = "
-            f"{x[any_size].min():.6g} to {x[any_size].max():.6g}"
+            f"    {metric['name']:<46} {metric['found'].sum():3d} frames, strongest "
+            f"{deviation[i]:+6.1f} at {xlabel} = {x[i]:.6g}"
+        )
+
+    # the frames that stand out, and in how many of the metrics
+    count = np.sum([metric["found"] for metric in metrics], axis=0)
+    for i in np.flatnonzero(count):
+        which = "; ".join(metric["name"] for metric in metrics if metric["found"][i])
+        lines.append(f"  {xlabel} = {x[i]:.6g}: stands out in {count[i]} metric(s): {which}")
+    box = found.any(axis=0)
+    several = count >= 2
+    # neighbouring frames that each stand out in something
+    neighbours = (count[1:] > 0) & (count[:-1] > 0)
+    if box.any() or several.any() or neighbours.any():
+        frames_found = box | several
+        frames_found[1:] |= neighbours
+        frames_found[:-1] |= neighbours
+        lines.append(
+            f"  SIGNAL in {frames_found.sum()} of the {frames} frames, {xlabel} = "
+            f"{x[frames_found].min():.6g} to {x[frames_found].max():.6g}"
+        )
+    elif count.any():
+        lines.append(
+            f"  POSSIBLE SIGNAL: {np.count_nonzero(count)} frame(s) stand out in one metric, "
+            "with no neighbour that stands out. This can be chance."
         )
     else:
-        lines.append("  NO SIGNAL: no frame is above the threshold")
+        lines.append("  NO SIGNAL: no frame stands out in any metric")
     for line in lines:
         pipeline.log(line)
 
@@ -140,9 +216,20 @@ for scan_id in SCAN_IDS:
             columns = ("peak", "chance", "row", "column")
             for row in zip(x, *(signal[key][s] for key in columns)):
                 f.write("{:.6f} {:.3f} {:.2g} {} {}\n".format(*row))
+        f.write("# the deviation of each frame from the median frame, for the metrics:\n")
+        for number, metric in enumerate(metrics):
+            f.write(f"#   column {number + 2}: {metric['name']}\n")
+        for i in range(frames):
+            values = " ".join(f"{metric['deviation'][i]:.2f}" for metric in metrics)
+            f.write(f"{x[i]:.6f} {values}\n")
     with h5py.File(base + ".h5", "w") as f:
         for key, value in signal.items():
             f[key] = value
+        for number, metric in enumerate(metrics):
+            group = f.create_group(f"metrics/{number}")
+            group.attrs["name"], group.attrs["unit"] = metric["name"], metric["unit"]
+            for key in ("values", "deviation", "found"):
+                group[key] = metric[key]
         f["motors"] = dset.motors
         f.attrs["motor_names"] = json.dumps(dset.scan_params["motor_names"])
         f.attrs["settings"] = json.dumps({k: v for k, v in globals().items() if k.isupper()})
@@ -154,4 +241,12 @@ for scan_id in SCAN_IDS:
         ROI,
         base + ".png",
         suptitle=f"{name}: {dset.scan_params['scan_command']}",
+    )
+    pipeline.metrics_figure(
+        x,
+        xlabel,
+        metrics,
+        DETECTION,
+        os.path.join(OUT_DIR, name + "_metrics.png"),
+        suptitle=f"{name}: metrics of each frame",
     )

@@ -714,8 +714,24 @@ def _local_significance(z, size, stride=7):
     return smooth
 
 
+def _deviation(values):
+    """Values minus their median, in units of their scatter (not changed by a few outliers)."""
+    values = np.asarray(values, dtype=np.float64)
+    sigma = _robust_sigma(values[np.isfinite(values)])
+    return np.nan_to_num((values - np.nanmedian(values)) / (sigma if sigma > 0 else 1.0))
+
+
 def frame_signal(
-    dset, mode="auto", roi=None, sizes=(2, 6, 20), pixel_clip=5.0, false_alarm=0.01, width=1
+    dset,
+    mode="auto",
+    roi=None,
+    sizes=(2, 6, 20),
+    pixel_clip=5.0,
+    false_alarm=0.01,
+    width=1,
+    remove_static=True,
+    detection=5.0,
+    pixel_snr=3.0,
 ):
     """Search each frame of a scan for a small signal above the noise.
 
@@ -746,6 +762,12 @@ def frame_signal(
             above the threshold.
         width (:obj:`int`): The number of neighbouring frames that are summed before the
             search (an odd number), for a signal that stays over several frames of the scan.
+        remove_static (:obj:`bool`): Subtract the mean of all the frames of the scan from
+            each frame, so that what is the same in all the frames does not count.
+        detection (:obj:`float`): A frame stands out in a metric when it is this many times
+            the scatter between the frames away from the median frame.
+        pixel_snr (:obj:`float`): The threshold of the metric that measures the bright area
+            of the frame, after it is smoothed with the middle one of the box sizes.
 
     Returns:
         :obj:`dict`: With, for each box size and each frame, shape=(len(sizes), frames):
@@ -753,6 +775,11 @@ def frame_signal(
             - peak: the highest box of the frame, in units of the noise of the boxes.
             - chance: the probability that noise gives a box this high somewhere in the scan.
             - row, column: the detector pixel at the centre of the highest box.
+
+            metrics, a list with one dict for each metric of the frames (see frame_signal.py
+            for what they are) with the keys name, unit, values (one for each frame),
+            deviation (values minus their median over the scan, in units of their scatter
+            over the scan), found (True for the frames that stand out) and two_sided,
 
             and threshold (the peak above which a frame holds signal, for each box size),
             best (index of the box size with the most significant frame), strongest
@@ -792,6 +819,13 @@ def frame_signal(
     # a pixel that reads the same value in all the frames gets a noise floor of one count.
     sigma = np.maximum(sigma, 1.0)
 
+    # what is the same in all the frames: the mean frame, in units of the noise
+    static = np.zeros(data.shape[:2], dtype=np.float32)
+    for i in range(frames):
+        static += np.clip((data[..., i] - mean) / sigma, -pixel_clip, pixel_clip) / frames
+    if remove_static:
+        log("subtracted the mean of all the frames from each frame")
+
     cache = {}
 
     def normalised(i):
@@ -800,6 +834,8 @@ def frame_signal(
         for j in range(first, last + 1):
             if j not in cache:
                 cache[j] = np.clip((data[..., j] - mean) / sigma, -pixel_clip, pixel_clip)
+                if remove_static:
+                    cache[j] -= static
         for j in [j for j in cache if j < first]:
             del cache[j]
         if first == last:
@@ -809,15 +845,46 @@ def frame_signal(
     peak = np.empty((len(sizes), frames))
     position = np.empty((len(sizes), frames), dtype=int)
     max_frames = np.full((len(sizes), *data.shape[:2]), -np.inf, dtype=np.float32)
-    mean_frame = np.zeros(data.shape[:2], dtype=np.float64)
+    names = [
+        "summed intensity",
+        f"area above {pixel_snr:g} sigma",
+        "spread of the smoothed frame",
+        "skewness of the smoothed frame",
+        "centroid along the rows",
+        "centroid along the columns",
+        "correlation with the frame before",
+    ]
+    other = {name: np.full(frames, np.nan) for name in names}
+    # weights of the first moments, such that noise gives a moment with a spread of one
+    row_weights = np.arange(data.shape[0]) - (data.shape[0] - 1) / 2
+    row_weights /= np.sqrt(max((row_weights**2).sum() * data.shape[1], 1))
+    column_weights = np.arange(data.shape[1]) - (data.shape[1] - 1) / 2
+    column_weights /= np.sqrt(max((column_weights**2).sum() * data.shape[0], 1))
+    middle = len(sizes) // 2
+    before = []
     for i in range(frames):
         z = normalised(i)
-        mean_frame += cache[i]
         for s, size in enumerate(sizes):
             boxes = _local_significance(z, size)
             position[s, i] = np.argmax(boxes)
             peak[s, i] = boxes.flat[position[s, i]]
             np.maximum(max_frames[s], boxes, out=max_frames[s])
+            if s == middle:
+                # one value for each box, to compare with the frame before (the last one
+                # that shares no frame with this one when neighbouring frames are summed)
+                before.append(boxes[size // 2 :: size, size // 2 :: size].ravel())
+                if len(before) > width:
+                    other[names[6]][i] = np.corrcoef(before[-1], before.pop(0))[0, 1]
+                # the statistics of the frame after it is smoothed with this box, which
+                # takes away the noise of the single pixels
+                average, spread = boxes.mean(dtype=np.float64), boxes.std(dtype=np.float64)
+                other[names[1]][i] = np.count_nonzero(boxes > pixel_snr)
+                other[names[2]][i] = spread
+                cubed = np.mean((boxes - average) ** 3, dtype=np.float64)
+                other[names[3]][i] = cubed / max(spread, 1e-12) ** 3
+        other[names[0]][i] = z.sum(dtype=np.float64) / np.sqrt(z.size)
+        other[names[4]][i] = row_weights @ z.sum(axis=1, dtype=np.float64)
+        other[names[5]][i] = column_weights @ z.sum(axis=0, dtype=np.float64)
         if (i + 1) % 50 == 0:
             log(f"searched {i + 1} of the {frames} frames")
 
@@ -835,14 +902,52 @@ def frame_signal(
     best, strongest = np.unravel_index(np.argmin(chance - 1e-9 * peak), peak.shape)
 
     # the mean of all the frames holds what is there in all of them
-    mean_frame = (mean_frame / np.sqrt(frames)).astype(np.float32)
+    mean_frame = static * np.sqrt(frames)
     mean_boxes = [_local_significance(mean_frame, size) for size in sizes]
     mean_position = np.array([np.argmax(boxes) for boxes in mean_boxes])
 
     row0, column0 = (roi[0], roi[2]) if roi else (0, 0)
     rows, columns = np.unravel_index(position, data.shape[:2])
     mean_rows, mean_columns = np.unravel_index(mean_position, data.shape[:2])
+
+    # all the metrics of the frames, and the frames that stand out in each of them
+    metrics = []
+    for s, size in enumerate(sizes):
+        metrics.append(
+            {
+                "name": f"highest box, {size} x {size} pixels",
+                "unit": "sigma",
+                "values": peak[s],
+                "deviation": _deviation(peak[s]),
+                "found": peak[s] > threshold[s],
+                "threshold": float(threshold[s]),
+            }
+        )
+    for s, size in enumerate(sizes):
+        # how far the highest box is from where it usually is
+        distance = np.hypot(rows[s] - np.median(rows[s]), columns[s] - np.median(columns[s]))
+        metrics.append(
+            {
+                "name": f"distance of the highest box, {size} x {size} pixels",
+                "unit": "pixels",
+                "values": distance,
+                "deviation": _deviation(distance),
+            }
+        )
+    units = ["sigma", "pixels", "sigma", "", "sigma", "sigma", ""]
+    for name, unit in zip(names, units):
+        metrics.append(
+            {"name": name, "unit": unit, "values": other[name], "deviation": _deviation(other[name])}
+        )
+        metrics[-1]["two_sided"] = name.startswith("centroid")
+    for metric in metrics:
+        metric.setdefault("two_sided", False)
+        if "found" not in metric:
+            deviation = metric["deviation"]
+            metric["found"] = (np.abs(deviation) if metric["two_sided"] else deviation) > detection
+
     return {
+        "metrics": metrics,
         "sizes": np.array(sizes),
         "peak": peak,
         "chance": chance,
@@ -920,6 +1025,58 @@ def signal_figure(x, xlabel, signal, roi, path, suptitle=None):
         ax.set_title(f"{title}, {size} x {size} pixel boxes", fontsize=10)
         ax.set_xlabel("detector column")
         ax.set_ylabel("detector row")
+    if suptitle:
+        fig.suptitle(suptitle)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")
+
+
+def metrics_figure(x, xlabel, metrics, detection, path, suptitle=None):
+    """Write all the metrics of the frames of a scan to a png file, see frame_signal().
+
+    One panel for each metric, with the frames that stand out marked in red, and a last
+    panel with the number of metrics that each frame stands out in.
+
+    Args:
+        x (:obj:`numpy.ndarray`): The motor position (or the number) of each frame.
+        xlabel (:obj:`str`): The label of x.
+        metrics (:obj:`list` of :obj:`dict`): The metrics of frame_signal().
+        detection (:obj:`float`): The deviation above which a frame stands out.
+        path (:obj:`str`): The png file to write.
+        suptitle (:obj:`str`): Title of the figure.
+    """
+    columns = 3
+    rows = int(np.ceil((len(metrics) + 1) / columns))
+    fig, axes = plt.subplots(rows, columns, figsize=(15, 2.7 * rows), sharex=True, squeeze=False)
+    axes = axes.ravel()
+    for ax, metric in zip(axes, metrics):
+        values, found = metric["values"], metric["found"]
+        finite = values[np.isfinite(values)]
+        median, sigma = np.median(finite), _robust_sigma(finite)
+        if "threshold" in metric:
+            ax.axhline(metric["threshold"], color="0.4", linestyle="--", linewidth=1)
+        else:
+            low = median - detection * sigma if metric["two_sided"] else median
+            ax.axhspan(low, median + detection * sigma, color="0.9")
+        ax.axhline(median, color="0.6", linewidth=0.8)
+        ax.plot(x, values, "o-", color="tab:blue", markersize=2.5, linewidth=0.8)
+        ax.plot(x[found], values[found], "o", color="tab:red", markersize=5)
+        unit = f" ({metric['unit']})" if metric["unit"] else ""
+        ax.set_title(metric["name"] + unit, fontsize=9)
+        ax.ticklabel_format(axis="x", useOffset=False)
+    ax = axes[len(metrics)]
+    count = np.sum([metric["found"] for metric in metrics], axis=0)
+    ax.bar(x, count, width=np.ptp(x) / len(x), color="tab:red")
+    ax.set_title("number of metrics that the frame stands out in", fontsize=9)
+    for ax in axes[len(metrics) + 1 :]:
+        ax.set_visible(False)
+    for ax in axes[-columns:]:
+        ax.set_xlabel(xlabel)
+    for ax in axes[len(metrics) + 1 - columns : len(metrics) + 1]:
+        ax.set_xlabel(xlabel)
+        ax.tick_params(labelbottom=True)
     if suptitle:
         fig.suptitle(suptitle)
     fig.tight_layout()
