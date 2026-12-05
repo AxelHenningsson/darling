@@ -227,3 +227,34 @@ which ones. It writes `<name>_resolution.png`, `<name>_resolution.h5` and
   The widths are given summed over the other motor and as a cut through the centre (what a 1D
   scan sees), along the long and short axis of the profile, and in reciprocal space relative
   to |q| (across q for the rocking direction, along q for the strain direction).
+
+## Is there any signal? (`frame_signal.py`)
+
+For a scan where it is not clear that anything diffracts (e.g a rocking scan over a weak
+reflection). Set `DATA_DIR` and `SCAN_IDS` as for `rocking.py` and run it. Nothing is
+thresholded: the background is subtracted from each frame and the frame is summed over the
+detector (or the `ROI`), so that a signal that is too weak to see in the single pixels still
+shows in the sum. The sum of each frame is compared to its noise, which is the scatter of the
+sum between the dark frames or between the frames of the scan (the larger one). The number of
+pixels far above their own noise (`PIXEL_SNR`) is counted as well, this finds a signal that
+sits in only a few pixels. The log and `<name>_signal.txt` say whether any frame is more than
+`DETECTION` (5) sigma above the background, and give the smallest summed intensity that would
+have been found:
+
+```
+noise of the summed intensity of a frame   739.2 counts (zero is the mean of the 20 dark frames)
+strongest frame                            4488 counts   (6.07 sigma) at samRx = 0.365274
+smallest sum that would be found           3696 counts
+SIGNAL: 1 of the 150 frames are above 5 sigma in the summed intensity, 1 in the number of bright pixels
+```
+
+`<name>_signal.png` shows the two curves over the scan, the strongest frame and the mean of
+all the frames (both background subtracted), `<name>_signal.h5` holds the same.
+
+- The noise of the sum grows with the square root of the number of pixels, so a `ROI` around
+  the place where the signal is expected finds a much weaker signal than the full detector.
+- A sum that is above the noise by the same amount in all the frames is a background that
+  comes with the beam, not a reflection. Look for a peak on top of it.
+- `BACKGROUND = "scan"` takes the background of each pixel as its median over the scan, for
+  scans without dark files (e.g the lambda detector). It needs signal in less than half of
+  the frames.

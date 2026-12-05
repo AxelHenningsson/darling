@@ -391,23 +391,20 @@ class APSScan(Reader):
         """
         return float(np.mean(self.fetch(scan_motor, scan_id)))
 
-    def dark(self, scan_id, roi=None, return_std=False):
-        """Load the mean dark image of a scan.
+    def dark_frames(self, scan_id, roi=None):
+        """Load the dark frames of a scan.
 
         The dark frames are collected in separate files directly before and after the scan, in
         the same folder. For scan number N these are ``<sample>_dark_before_<N-1>.h5`` and
-        ``<sample>_dark_after_<N+1>.h5``. All the dark frames that are found are averaged.
+        ``<sample>_dark_after_<N+1>.h5``.
 
         Args:
             scan_id (:obj:`str`): The scan id of the scan (not of the dark files).
             roi (:obj:`tuple` of :obj:`int`): row_min row_max and column_min and column_max,
                 defaults to None, in which case the full detector is loaded.
-            return_std (:obj:`bool`): Also return the per-pixel standard deviation of the dark
-                frames. Defaults to False.
 
         Returns:
-            :obj:`numpy.ndarray`: The mean dark image of shape=(a,b) and type np.float32. With
-                return_std=True the standard deviation image of the same shape is also returned.
+            :obj:`numpy.ndarray`: All the dark frames that are found, of shape=(n,a,b).
         """
         dark_files = self.config.get_dark_files(scan_id)
         if len(dark_files) == 0:
@@ -428,7 +425,23 @@ class APSScan(Reader):
                 ]
                 dset = max(candidates, key=lambda d: d.shape[0])
                 frames.append(dset[:, r1:r2, c1:c2])
-        frames = np.concatenate(frames, axis=0)
+        return np.concatenate(frames, axis=0)
+
+    def dark(self, scan_id, roi=None, return_std=False):
+        """Load the mean dark image of a scan, the average of all its dark frames.
+
+        Args:
+            scan_id (:obj:`str`): The scan id of the scan (not of the dark files).
+            roi (:obj:`tuple` of :obj:`int`): row_min row_max and column_min and column_max,
+                defaults to None, in which case the full detector is loaded.
+            return_std (:obj:`bool`): Also return the per-pixel standard deviation of the dark
+                frames. Defaults to False.
+
+        Returns:
+            :obj:`numpy.ndarray`: The mean dark image of shape=(a,b) and type np.float32. With
+                return_std=True the standard deviation image of the same shape is also returned.
+        """
+        frames = self.dark_frames(scan_id, roi)
         mean = frames.mean(axis=0).astype(np.float32)
         if return_std:
             return mean, frames.std(axis=0).astype(np.float32)

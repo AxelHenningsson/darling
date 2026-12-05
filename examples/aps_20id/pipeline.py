@@ -1,6 +1,6 @@
 """Shared steps of the APS 20-ID batch analysis scripts.
 
-Each of the scripts in this folder (rocking.py, mosa.py, strain.py, strain_mosa.py) sets its
+Each of the analysis scripts (rocking.py, mosa.py, strain.py, strain_mosa.py) sets its
 parameters at the top and then calls the functions in this file, in this order:
 
     load               load the scan (and only the detector roi that is asked for)
@@ -682,6 +682,196 @@ def motor_label(dset, axis):
     path = dset.scan_params["motor_names"][axis]
     short_names = {p: name for name, p in dset.reader.config.motor_map.items()}
     return short_names.get(path, os.path.basename(path))
+
+
+# =============================================================================================
+# Signal above the noise in the frames of a scan, see frame_signal.py
+# =============================================================================================
+
+
+def _robust_sigma(values):
+    """The spread of values that is not changed by a few outliers (scaled median deviation)."""
+    sigma = 1.4826 * np.median(np.abs(values - np.median(values)))
+    return sigma if sigma > 0 else np.std(values)
+
+
+def frame_signal(dset, mode="auto", roi=None, pixel_snr=5.0):
+    """The intensity above the background in each frame of a scan, against the noise.
+
+    The data set must hold the data as it was loaded, without the background removed. Two
+    numbers are made for each frame: the intensity summed over the detector after the
+    background is subtracted, and the number of pixels that are far above their own noise.
+    The noise of the summed intensity is measured as the scatter of the sum between the
+    frames (the dark frames or the frames of the scan, the larger one), so it holds all that
+    changes from frame to frame (also offsets that are common to all the pixels, which the
+    noise of the single pixels does not show).
+
+    Args:
+        dset (:obj:`darling.DataSet`): The data set as loaded, see load().
+        mode (:obj:`str`): Where the background and the noise are taken from. "dark" uses
+            the dark frames of the scan, "scan" the scan itself (the median of each pixel
+            over the scan and the scatter of the frames around the median frame, which
+            needs signal in less than half of the frames). "auto" is "dark" when the scan
+            has at least 3 dark frames, else "scan".
+        roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
+        pixel_snr (:obj:`float`): A pixel is counted as bright in a frame when it is this
+            many times its noise above its background.
+
+    Returns:
+        :obj:`dict`: With one value per frame, in the shape of the scan:
+
+            - total: the summed intensity above the background (counts).
+            - significance: total in units of its noise. With the dark frames as the
+              reference this is relative to no beam, else relative to the median frame.
+            - bright: the number of pixels above pixel_snr.
+            - bright_significance: bright above its median over the scan, in units of its
+              scatter over the scan.
+
+            and noise (of total, counts), scan_noise (the scatter of total between the frames
+            of the scan, counts), reference ("dark" or "scan"), dark_frames (their number),
+            strongest (index of the frame with the highest significance), strongest_frame and
+            mean_frame (background subtracted images) and background_mean, background_sigma.
+    """
+    reader, scan_id = dset.reader, dset.scan_params["scan_id"]
+    scan_shape = dset.data.shape[2:]
+    data = dset.data.reshape(*dset.data.shape[:2], -1)
+    repeats = dset.scan_params.get("frames_per_position", 1)
+
+    darks = None
+    if mode in ("auto", "dark") and len(reader.config.get_dark_files(scan_id)) > 0:
+        darks = reader.dark_frames(scan_id, roi)
+    if mode == "dark" and (darks is None or len(darks) < 3):
+        raise ValueError(f"BACKGROUND = 'dark' needs at least 3 dark frames for scan {scan_id}")
+    if darks is not None and len(darks) < 3:
+        darks = None
+
+    if darks is not None:
+        # the data is the sum of several frames per motor position, so is its background.
+        mean = darks.mean(axis=0, dtype=np.float64) * repeats
+        sigma = darks.std(axis=0, dtype=np.float64) * np.sqrt(repeats)
+        log(f"background: mean of {len(darks)} dark frames")
+    else:
+        mean = np.empty(data.shape[:2], dtype=np.float64)
+        sigma = np.empty(data.shape[:2], dtype=np.float64)
+        # row by row, to not make a float copy of the data
+        for row in range(data.shape[0]):
+            values = data[row].astype(np.float32)
+            mean[row] = np.median(values, axis=1)
+            sigma[row] = 1.4826 * np.median(np.abs(values - mean[row][:, None]), axis=1)
+        log("background: median of each pixel over the scan")
+    # a pixel that reads the same value in all the frames gets a noise floor of one count.
+    sigma = np.maximum(sigma, 1.0)
+
+    total = np.empty(data.shape[2])
+    bright = np.empty(data.shape[2])
+    mean_frame = np.zeros(data.shape[:2])
+    for i in range(data.shape[2]):
+        frame = data[..., i] - mean
+        total[i] = frame.sum()
+        bright[i] = np.count_nonzero(frame > pixel_snr * sigma)
+        mean_frame += frame / data.shape[2]
+
+    scan_noise = _robust_sigma(total)
+    if darks is not None:
+        # the noise of the sum of one frame is the larger one of the scatter between the dark
+        # frames (few frames, so not well known) and between the frames of the scan. Added to
+        # this is the noise of the mean dark that is subtracted from the frame.
+        dark_noise = darks.sum(axis=(1, 2), dtype=np.float64).std(ddof=1)
+        frame_noise = max(dark_noise * np.sqrt(repeats), scan_noise)
+        noise = np.sqrt(frame_noise**2 + (repeats * dark_noise) ** 2 / len(darks))
+        significance = total / noise
+    else:
+        noise = scan_noise
+        significance = (total - np.median(total)) / noise
+
+    # the dark frames can not tell how many pixels are bright by chance (their noise is
+    # measured from the same few frames), so this is compared between the frames of the scan.
+    typical = np.median(bright)
+    spread = max(_robust_sigma(bright), np.sqrt(typical), 1.0)
+    strongest = int(np.argmax(significance))
+    return {
+        "total": total.reshape(scan_shape),
+        "significance": significance.reshape(scan_shape),
+        "bright": bright.reshape(scan_shape),
+        "bright_significance": ((bright - typical) / spread).reshape(scan_shape),
+        "noise": float(noise),
+        "scan_noise": float(scan_noise),
+        "reference": "dark" if darks is not None else "scan",
+        "dark_frames": 0 if darks is None else len(darks),
+        "strongest": strongest,
+        "strongest_frame": data[..., strongest] - mean,
+        "mean_frame": mean_frame,
+        "background_mean": mean,
+        "background_sigma": sigma,
+    }
+
+
+def signal_figure(x, xlabel, signal, detection, pixel_snr, path, suptitle=None):
+    """Write the signal of each frame of a scan to a png file, see frame_signal().
+
+    Args:
+        x (:obj:`numpy.ndarray`): The motor position (or the number) of each frame.
+        xlabel (:obj:`str`): The label of x.
+        signal (:obj:`dict`): The output of frame_signal().
+        detection (:obj:`float`): The significance above which a frame holds signal.
+        pixel_snr (:obj:`float`): The threshold that the bright pixels were counted with.
+        path (:obj:`str`): The png file to write.
+        suptitle (:obj:`str`): Title of the figure.
+    """
+    total = signal["total"].ravel()
+    significance = signal["significance"].ravel()
+    bright = signal["bright"].ravel()
+    bright_significance = signal["bright_significance"].ravel()
+    # the level of no signal: no beam (dark frames) or the median frame of the scan
+    zero = 0.0 if signal["reference"] == "dark" else np.median(total)
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.4))
+    ax = axes[0, 0]
+    ax.axhspan(
+        zero - detection * signal["noise"],
+        zero + detection * signal["noise"],
+        color="0.88",
+        label=f"within {detection:g} sigma of the noise",
+    )
+    ax.axhline(zero, color="0.5", linewidth=0.8)
+    ax.plot(x, total, "o-", color="tab:blue", markersize=4, linewidth=1)
+    found = significance > detection
+    ax.plot(x[found], total[found], "o", color="tab:red", markersize=6, label="signal")
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("summed intensity above the background (counts)")
+    ax.set_title("summed intensity of each frame")
+    ax.ticklabel_format(axis="x", useOffset=False)
+    ax.legend(loc="best", frameon=False)
+
+    ax = axes[0, 1]
+    ax.plot(x, bright, "o-", color="tab:blue", markersize=4, linewidth=1)
+    found = bright_significance > detection
+    ax.plot(x[found], bright[found], "o", color="tab:red", markersize=6, label="signal")
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("number of pixels")
+    ax.set_title(f"pixels more than {pixel_snr:g} sigma above their background")
+    ax.ticklabel_format(axis="x", useOffset=False)
+    if found.any():
+        ax.legend(loc="best", frameon=False)
+
+    best = signal["strongest"]
+    images = [
+        (signal["strongest_frame"], f"strongest frame ({xlabel} = {x[best]:.6g})"),
+        (signal["mean_frame"], "mean of all the frames"),
+    ]
+    for ax, (image, title) in zip(axes[1], images):
+        vmin, vmax = np.percentile(image, [1, 99.9])
+        im = ax.imshow(image, cmap="magma", vmin=vmin, vmax=vmax, interpolation="nearest")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="counts above the background")
+        ax.set_title(title)
+        ax.set_xlabel("detector column")
+        ax.set_ylabel("detector row")
+    if suptitle:
+        fig.suptitle(suptitle)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    log(f"saved {path}")
 
 
 # =============================================================================================
