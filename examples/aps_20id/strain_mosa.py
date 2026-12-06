@@ -22,17 +22,25 @@ import pipeline
 # Parameters
 # =============================================================================================
 
-# folder that holds the scan files. Each step of 2theta is its own h5 file, named
-# <dataset>_tth00, <dataset>_tth01, ... with a dark file before and after it. If these are
-# written to one folder each, give a pattern that matches all of the folders:
+# folder that holds the scan files. Each step of 2theta has its own files, named
+# <dataset>_tth00, <dataset>_tth01, ... A step holds one file for each position of the slow
+# sample rotation (e.g 3 files for 3 positions of samRz, each with the frames of a sweep of
+# samRx), with one dark file before the first and one after the last of them:
+#     SAMPLE_tth00_dark_before_004516.h5
+#     SAMPLE_tth00_004517.h5, SAMPLE_tth00_004518.h5, SAMPLE_tth00_004519.h5
+#     SAMPLE_tth00_dark_after_004520.h5
+#     SAMPLE_tth01_dark_before_004521.h5
+#     ...
+# The whole mosa scan of a step in a single file works as well. If the steps are written to
+# one folder each, give a pattern that matches all of the folders:
 # DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE_tth*"
-DATA_DIR = "/home/s20a/cretton_dec26/gh2/SAMPLE"
+DATA_DIR = "/home/s20a/cretton_dec26/gh2/grain_707_0pct_strainmosa"
 
 # the scans to process, one after the other. A scan is given by the names of its files,
 # "SAMPLE_tth*" takes the mosa scans of all the 2theta steps (dark files are skipped) and "all"
 # takes all the scan files in DATA_DIR. A range of file numbers, "600-680", or a list of
 # file numbers, "600,603,606", also works.
-SCAN_IDS = ["SAMPLE_tth*"]
+SCAN_IDS = ["grain_707_0pct_strainmosa_tth*"]
 
 # folder to write the results to
 OUT_DIR = "/home/s20a/cretton_dec26_analysis/analysis/strain_mosa"
@@ -85,8 +93,18 @@ ROCKING_MOTOR = "samRx"
 # the slope that is measured between the two maps as a check. 0 switches the correction off.
 ROCKING_PER_TWO_THETA = 0.5
 
+# When the objective moves to a new 2theta the image of the sample lands at a slightly
+# different place on the detector (tens of pixels over a scan). A pixel then sees a different
+# part of the sample at each 2theta, which shows as a false strain gradient over the sample.
+# True registers the image of each 2theta step (summed over the mosa scan) to the brightest
+# step and moves the frames back. The log prints the shifts. This needs a sample with an
+# outline or with contrast that is seen at all the steps, set it to False when the shifts in
+# the log make no sense.
+ALIGN_STEPS = True
+
 # detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
-ROI = None
+# (380, 820, 500, 1800) holds grain 707 on the gh2 detector with room for the image shift.
+ROI = (380, 820, 500, 1800)
 
 # how to remove the background:
 #   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
@@ -94,6 +112,12 @@ ROI = None
 #   "auto"      "dark" when dark files exist, else "estimate"
 #   "none"      leave the data as it is (e.g the photon counting lambda detector)
 BACKGROUND = "auto"
+
+# remove the offset of each detector row in each frame before the noise is thresholded. The
+# rows of the gh2 camera shift up and down together from frame to frame, which is a large part
+# of the noise of a weak signal. The offset is the median of the row, so the signal must fill
+# less than half of the width of the detector (or of the ROI) for this.
+STRIPES = False
 
 # readouts with a signal to noise ratio below these are set to zero, (primary, secondary).
 # see darling.filters.snr_threshold
@@ -107,6 +131,10 @@ FIT = False
 
 # pixels with a summed intensity below this are left out of the maps and the fit
 MIN_INTENSITY = 0.0
+
+# pixels with signal that hang together in a region of fewer pixels than this are left out of
+# the maps and the fit, e.g single pixels of noise away from the grain. 0 keeps all.
+MIN_REGION = 0
 
 # replace results that already exist
 OVERWRITE = False
@@ -122,13 +150,17 @@ for scan_id in SCAN_IDS:
 
     # load, clean and analyse
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 3, FRAMES_PER_POSITION)
-    background_mean, background_sigma = pipeline.remove_background(dset, BACKGROUND, SNR, ROI)
-    maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY)
+    background_mean, background_sigma = pipeline.remove_background(
+        dset, BACKGROUND, SNR, ROI, STRIPES
+    )
+    strain_axis = pipeline.strain_axis(dset, STRAIN_MOTOR)
+    step_shifts = pipeline.align_steps(dset, strain_axis) if ALIGN_STEPS else None
+    maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY, MIN_REGION)
     maps["background_mean"] = background_mean
     maps["background_sigma"] = background_sigma
+    maps["step_shifts"] = step_shifts
     mask = maps["mask"]
 
-    strain_axis = pipeline.strain_axis(dset, STRAIN_MOTOR)
     mosa_axes = [axis for axis in range(3) if axis != strain_axis]
 
     # the scattering angle of the reflection from the material and the energy

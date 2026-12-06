@@ -87,7 +87,7 @@ def load(data_dir, scan_id, motors, roi, ndim, frames_per_position=None):
     return dset
 
 
-def remove_background(dset, mode, snr, roi):
+def remove_background(dset, mode, snr, roi, stripes=False):
     """Threshold the noise and subtract the background, in place.
 
     Args:
@@ -95,6 +95,10 @@ def remove_background(dset, mode, snr, roi):
         mode (:obj:`str`): One of "dark", "estimate", "auto" or "none".
         snr (:obj:`tuple` of :obj:`float`): Primary and secondary signal to noise threshold.
         roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
+        stripes (:obj:`bool`): Remove the offset of each detector row in each frame before
+            the noise is thresholded. The rows of the gh2 camera shift up and down together
+            from frame to frame. The offset of a row is the median of the row above the
+            background, so the signal must fill less than half of the width that is loaded.
 
     Returns:
         :obj:`tuple` of :obj:`numpy.ndarray`: The mean and the standard deviation of the
@@ -126,6 +130,19 @@ def remove_background(dset, mode, snr, roi):
     # a pixel that reads the same value in all dark frames gets a noise floor of one count.
     sigma = np.maximum(np.asarray(sigma, dtype=np.float64), 1.0)
 
+    if stripes:
+        # frame by frame, to not make a float copy of the data
+        frames = dset.data.reshape(*dset.data.shape[:2], -1)
+        limit = np.iinfo(frames.dtype).max if frames.dtype.kind in "ui" else np.inf
+        spread = np.zeros(frames.shape[2])
+        for i in range(frames.shape[2]):
+            offset = np.median(frames[..., i] - mean, axis=1)
+            spread[i] = offset.std()
+            if frames.dtype.kind in "ui":
+                offset = np.round(offset)
+            frames[..., i] = np.clip(frames[..., i] - offset[:, None], 0, limit)
+        log(f"removed the offsets of the detector rows, {spread.mean():.1f} counts (rms)")
+
     darling.filters.snr_threshold(
         dset.data,
         mean,
@@ -142,7 +159,7 @@ def remove_background(dset, mode, snr, roi):
     return mean, sigma
 
 
-def analyse(dset, k, fit, min_intensity):
+def analyse(dset, k, fit, min_intensity, min_region=0):
     """Compute the per-pixel maps of a (cleaned) data set.
 
     Args:
@@ -150,6 +167,8 @@ def analyse(dset, k, fit, min_intensity):
         k (:obj:`int`): The number of peaks to keep per pixel.
         fit (:obj:`bool`): Fit a Gaussian to each pixel (1D and 2D scans only).
         min_intensity (:obj:`float`): Pixels with a summed intensity below this are masked.
+        min_region (:obj:`int`): Pixels with signal that hang together in a region of fewer
+            pixels than this are masked, e.g single pixels of noise away from the sample.
 
     Returns:
         :obj:`dict`: The maps, all with the detector shape=(rows, columns) as leading shape.
@@ -169,6 +188,12 @@ def analyse(dset, k, fit, min_intensity):
     axes = tuple(range(2, data.ndim))
     maps["intensity"] = data.sum(axis=axes, dtype=np.float64)
     maps["mask"] = maps["intensity"] > max(min_intensity, 0)
+    if min_region and min_region > 1:
+        regions, number = label(maps["mask"])
+        sizes = np.bincount(regions.ravel())
+        sizes[0] = 0
+        maps["mask"] = sizes[regions] >= min_region
+        log(f"{np.sum(sizes >= min_region)} of the {number} regions with signal are kept")
     log(f"{100 * maps['mask'].mean():.1f} % of the pixels hold signal")
 
     com, covariance = darling.properties.moments(data, motors)
@@ -216,6 +241,83 @@ def analyse(dset, k, fit, min_intensity):
         log("no Gaussian fit is available for 3D scans, skipping the fit")
 
     return maps
+
+
+def _image_shift(image, reference):
+    """The shift (rows, columns) of an image relative to a reference, by cross-correlation."""
+    a = np.fft.rfft2(image - image.mean())
+    b = np.fft.rfft2(reference - reference.mean())
+    correlation = np.fft.fftshift(np.fft.irfft2(a * np.conj(b), s=image.shape))
+    i, j = np.unravel_index(np.argmax(correlation), correlation.shape)
+
+    def vertex(before, at, after):
+        # the top of the parabola through three points, for a fraction of a pixel
+        curvature = before - 2 * at + after
+        return 0.0 if curvature == 0 else 0.5 * (before - after) / curvature
+
+    rows, columns = correlation.shape
+    di = vertex(correlation[i - 1, j], correlation[i, j], correlation[(i + 1) % rows, j])
+    dj = vertex(correlation[i, j - 1], correlation[i, j], correlation[i, (j + 1) % columns])
+    return i + di - rows // 2, j + dj - columns // 2
+
+
+def align_steps(dset, axis, min_fraction=0.02):
+    """Shift the frames of each step of a motor such that the image stays in place, in place.
+
+    When the objective is moved to a new 2theta the image of the sample lands at a slightly
+    different place on the detector. A pixel then sees a different part of the sample at each
+    2theta, which gives a false gradient in the strain over the sample (and wrong widths). The
+    images of the steps (each summed over the other motor) are registered to the image of the
+    brightest step by cross-correlation and all the frames of a step are moved back by its
+    shift, to the nearest pixel.
+
+    The data must have its background removed. Steps that hold too little signal to be
+    registered get the shift of the nearest step that could be.
+
+    Args:
+        dset (:obj:`darling.DataSet`): The cleaned data set of a 2D scan.
+        axis (:obj:`int`): The scan dimension of the motor whose steps are aligned.
+        min_fraction (:obj:`float`): Steps with less than this fraction of the intensity of
+            the brightest step are not registered.
+
+    Returns:
+        :obj:`numpy.ndarray`: The shift of the image at each step relative to the brightest
+            step in pixels (rows, columns), of shape=(steps, 2), before it was removed.
+    """
+    data = np.moveaxis(dset.data, 2 + axis, 2)  # rows, columns, steps, other motor(s)
+    steps = data.shape[2]
+    images = np.stack(
+        [
+            data[:, :, k].reshape(*data.shape[:2], -1).sum(axis=2, dtype=np.float64)
+            for k in range(steps)
+        ]
+    )
+    totals = images.sum(axis=(1, 2))
+    reference = int(np.argmax(totals))
+    measured = totals >= min_fraction * totals[reference]
+    shifts = np.zeros((steps, 2))
+    known = np.flatnonzero(measured)
+    brightest = images[reference] / images[reference].max()
+    for k in known:
+        shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
+    for k in np.flatnonzero(~measured):
+        shifts[k] = shifts[known[np.argmin(np.abs(known - k))]]
+
+    rows, columns = data.shape[:2]
+    for k in range(steps):
+        dr, dc = (int(v) for v in np.round(-shifts[k]))
+        if dr == 0 and dc == 0:
+            continue
+        moved = np.zeros_like(data[:, :, k])
+        source = data[max(-dr, 0) : rows - max(dr, 0), max(-dc, 0) : columns - max(dc, 0), k]
+        moved[max(dr, 0) : rows - max(-dr, 0), max(dc, 0) : columns - max(-dc, 0)] = source
+        data[:, :, k] = moved
+    motor = motor_label(dset, axis)
+    log(f"image shift at each step of {motor}, relative to step {reference} (rows, columns):")
+    for k in range(steps):
+        note = "" if measured[k] else "  (too weak to measure, taken from the nearest step)"
+        log(f"  step {k}: {shifts[k, 0]:+6.1f} {shifts[k, 1]:+6.1f}{note}")
+    return shifts
 
 
 def masked(image, mask):

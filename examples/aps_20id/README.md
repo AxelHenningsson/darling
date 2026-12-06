@@ -126,6 +126,20 @@ SAMPLE_tth01_dark_before_000602.h5
 ...
 ```
 
+A step of a strain-mosaicity scan holds one file for each position of the slow sample
+rotation, here 3 positions of `samRz` with a sweep of `samRx` in each file, with one dark file
+before the first and one after the last of them:
+
+```
+SAMPLE_tth00_dark_before_004516.h5
+SAMPLE_tth00_004517.h5
+SAMPLE_tth00_004518.h5
+SAMPLE_tth00_004519.h5
+SAMPLE_tth00_dark_after_004520.h5
+SAMPLE_tth01_dark_before_004521.h5
+...
+```
+
 `SCAN_IDS = ["SAMPLE_tth*"]` takes the files of all the steps as one scan, the dark files are
 found by their numbers. The 2theta of each file is read from `instrument/DMS/Zonda/rx`
 (`obrx`). If each step is written to its own folder, `DATA_DIR` can be a pattern that matches
@@ -164,6 +178,25 @@ the sample are all strain and 0 when they are all lattice rotation.
 
 Readouts below the signal to noise thresholds (`SNR = (primary, secondary)`, default 5 and 3)
 are set to zero, then the mean background is subtracted.
+
+### Row offsets, noise pixels and image shifts
+
+- `STRIPES = True` removes the offset of each detector row in each frame before the noise is
+  thresholded. The rows of the gh2 camera shift up and down together from frame to frame
+  (about 25 counts rms). The offset is the median of the row, so the signal must fill less
+  than half of the width that is loaded: keep the `ROI` a few times wider than the grain.
+- `MIN_REGION = 50` leaves out pixels with signal that hang together in a region of fewer
+  than 50 pixels, e.g single pixels of noise away from the grain.
+- `ALIGN_STEPS = True` (`strain.py` and `strain_mosa.py`): when the objective moves to a new
+  2theta the image of the sample lands at a different place on the detector, by tens of
+  pixels over a scan and not by the same amount at each step. A pixel then sees a different
+  part of the sample at each 2theta, which shows as a false strain gradient over the sample
+  and too narrow 2theta widths. The image of each 2theta step (summed over the sample
+  rotations) is registered to the brightest step by cross-correlation and the frames are
+  moved back. The log prints the shift of each step and they are saved as `step_shifts` in
+  the maps file. A real strain gradient also moves the diffracting part of the sample with
+  2theta, but then the outline of the sample stays in place. Check the shifts in the log: set it to False when they make
+  no sense (e.g a sample that fills the field of view without contrast).
 
 ## Output
 
