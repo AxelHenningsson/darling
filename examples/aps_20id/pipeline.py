@@ -261,31 +261,47 @@ def _image_shift(image, reference):
     return i + di - rows // 2, j + dj - columns // 2
 
 
-def align_steps(dset, axis, min_fraction=0.02):
+def align_steps(dset, axis, mode=True, min_fraction=0.02):
     """Shift the frames of each step of a motor such that the image stays in place, in place.
 
     When the objective is moved to a new 2theta the image of the sample lands at a slightly
     different place on the detector. A pixel then sees a different part of the sample at each
-    2theta, which gives a false gradient in the strain over the sample (and wrong widths). The
-    images of the steps (each summed over the other motor) are registered to the image of the
-    brightest step by cross-correlation and all the frames of a step are moved back by its
-    shift, to the nearest pixel.
+    2theta, which gives a false gradient in the strain over the sample (and wrong widths). All
+    the frames of a step are moved back by the shift of its image, to the nearest pixel.
 
-    The data must have its background removed. Steps that hold too little signal to be
-    registered get the shift of the nearest step that could be.
+    The shift is a property of the instrument: it is the same number of pixels per degree of
+    2theta from scan to scan (as long as the detector is binned the same). It is either
+    measured on the scan or given:
+
+    - True: the images of the steps (each summed over the other motors) are registered to the
+      image of the brightest step by cross-correlation and each step gets its own shift. Steps
+      that hold too little signal to be registered get the shift of the nearest step that
+      could be.
+    - "line": as True, but a straight line is fitted through the shifts against the position
+      of the motor and the steps get the shift of the line. This also gives a shift to the
+      weak steps at the ends of a scan and removes the scatter of the registration.
+    - (rows, columns): a fixed shift of the image in pixels per unit of the motor, e.g the
+      slope that "line" printed for a scan with a strong signal. Nothing is measured.
+
+    The data must have its background removed. A real gradient of the strain along the
+    detector rows also moves the diffracting part of the sample from step to step: True and
+    "line" take this for a shift of the image and remove it, a fixed shift does not.
 
     Args:
-        dset (:obj:`darling.DataSet`): The cleaned data set of a 2D scan.
+        dset (:obj:`darling.DataSet`): The cleaned data set of a 2D or 3D scan.
         axis (:obj:`int`): The scan dimension of the motor whose steps are aligned.
+        mode (:obj:`bool`, :obj:`str` or :obj:`tuple` of :obj:`float`): True, "line" or the
+            fixed shift (rows, columns) in pixels per unit of the motor.
         min_fraction (:obj:`float`): Steps with less than this fraction of the intensity of
             the brightest step are not registered.
 
     Returns:
-        :obj:`numpy.ndarray`: The shift of the image at each step relative to the brightest
+        :obj:`numpy.ndarray`: The shift of the image at each step relative to the reference
             step in pixels (rows, columns), of shape=(steps, 2), before it was removed.
     """
     data = np.moveaxis(dset.data, 2 + axis, 2)  # rows, columns, steps, other motor(s)
     steps = data.shape[2]
+    positions = np.moveaxis(dset.motors[axis], axis, 0).reshape(steps, -1).mean(axis=1)
     images = np.stack(
         [
             data[:, :, k].reshape(*data.shape[:2], -1).sum(axis=2, dtype=np.float64)
@@ -295,13 +311,49 @@ def align_steps(dset, axis, min_fraction=0.02):
     totals = images.sum(axis=(1, 2))
     reference = int(np.argmax(totals))
     measured = totals >= min_fraction * totals[reference]
-    shifts = np.zeros((steps, 2))
-    known = np.flatnonzero(measured)
-    brightest = images[reference] / images[reference].max()
-    for k in known:
-        shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
-    for k in np.flatnonzero(~measured):
-        shifts[k] = shifts[known[np.argmin(np.abs(known - k))]]
+    motor = motor_label(dset, axis)
+    fixed = not isinstance(mode, (bool, str))
+
+    if fixed:
+        slope = np.asarray(mode, dtype=np.float64)
+        if slope.shape != (2,):
+            raise ValueError("The fixed image shift is (rows, columns) in pixels per unit")
+        shifts = (positions - positions[reference])[:, None] * slope[None, :]
+        log(
+            f"fixed image shift of {slope[0]:.0f} rows and {slope[1]:.0f} columns "
+            f"per unit of {motor}"
+        )
+    elif mode is True or mode == "line":
+        shifts = np.zeros((steps, 2))
+        known = np.flatnonzero(measured)
+        brightest = images[reference] / images[reference].max()
+        for k in known:
+            shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
+        registered = shifts.copy()
+        if mode == "line" and len(known) >= 3:
+            # weighted by the intensity of the steps, the weak steps register worst
+            slope = np.zeros(2)
+            for i in range(2):
+                slope[i], offset = np.polyfit(
+                    positions[known], registered[known, i], 1, w=np.sqrt(totals[known])
+                )
+                shifts[:, i] = slope[i] * positions + offset
+            shifts -= shifts[reference]
+            residual = registered - shifts
+            scatter = (residual[known] - residual[reference]).std(axis=0)
+            log(
+                f"image shift per unit of {motor}: {slope[0]:.0f} rows and {slope[1]:.0f} "
+                f"columns, the registered steps scatter by {scatter[0]:.1f} rows and "
+                f"{scatter[1]:.1f} columns around this line"
+            )
+            log(f"to use this for other scans: ALIGN_STEPS = ({slope[0]:.0f}, {slope[1]:.0f})")
+        else:
+            if mode == "line":
+                log("fewer than 3 steps could be registered, each step keeps its own shift")
+            for k in np.flatnonzero(~measured):
+                shifts[k] = shifts[known[np.argmin(np.abs(known - k))]]
+    else:
+        raise ValueError(f'ALIGN_STEPS is True, False, "line" or (rows, columns), not {mode!r}')
 
     rows, columns = data.shape[:2]
     for k in range(steps):
@@ -312,10 +364,12 @@ def align_steps(dset, axis, min_fraction=0.02):
         source = data[max(-dr, 0) : rows - max(dr, 0), max(-dc, 0) : columns - max(dc, 0), k]
         moved[max(dr, 0) : rows - max(-dr, 0), max(dc, 0) : columns - max(-dc, 0)] = source
         data[:, :, k] = moved
-    motor = motor_label(dset, axis)
     log(f"image shift at each step of {motor}, relative to step {reference} (rows, columns):")
     for k in range(steps):
-        note = "" if measured[k] else "  (too weak to measure, taken from the nearest step)"
+        note = ""
+        if not fixed and not measured[k]:
+            note = "  (too weak to register"
+            note += ", from the line)" if mode == "line" else ", taken from the nearest step)"
         log(f"  step {k}: {shifts[k, 0]:+6.1f} {shifts[k, 1]:+6.1f}{note}")
     return shifts
 

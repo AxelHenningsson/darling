@@ -187,16 +187,27 @@ are set to zero, then the mean background is subtracted.
   than half of the width that is loaded: keep the `ROI` a few times wider than the grain.
 - `MIN_REGION = 50` leaves out pixels with signal that hang together in a region of fewer
   than 50 pixels, e.g single pixels of noise away from the grain.
-- `ALIGN_STEPS = True` (`strain.py` and `strain_mosa.py`): when the objective moves to a new
-  2theta the image of the sample lands at a different place on the detector, by tens of
-  pixels over a scan and not by the same amount at each step. A pixel then sees a different
-  part of the sample at each 2theta, which shows as a false strain gradient over the sample
-  and too narrow 2theta widths. The image of each 2theta step (summed over the sample
-  rotations) is registered to the brightest step by cross-correlation and the frames are
-  moved back. The log prints the shift of each step and they are saved as `step_shifts` in
-  the maps file. A real strain gradient also moves the diffracting part of the sample with
-  2theta, but then the outline of the sample stays in place. Check the shifts in the log: set it to False when they make
-  no sense (e.g a sample that fills the field of view without contrast).
+- `ALIGN_STEPS` (`strain.py` and `strain_mosa.py`): when the objective moves to a new 2theta
+  the image of the sample moves along the rows of the detector, by about 11 pixels per
+  0.003 degree step. A pixel then sees a different part of the sample at each 2theta, which
+  shows as a false strain gradient along the rows (about 1e-3 over grain 707) and too narrow
+  2theta widths. The frames of each step are moved back by the shift of its image. The shifts
+  are printed in the log and saved as `step_shifts` in the maps file.
+  - `(-3800, 0)`: a fixed shift (rows, columns) in pixels per degree of 2theta, nothing is
+    measured. The shift is a property of the instrument: -3800 rows per degree was measured
+    on grain 707 and -3560 on a 10 times smaller grain (gh2 frames of 2048 x 1500 pixels).
+  - `"line"`: the image of each 2theta step (summed over the sample rotations) is registered
+    to the brightest step by cross-correlation, a straight line is fitted through the shifts
+    against 2theta and the steps are moved by the line. The log prints the slope, in the form
+    to paste as a fixed shift for other scans.
+  - `True`: each step is moved by its own registered shift, weak steps take the shift of the
+    nearest step that could be registered.
+  - `False`: the frames are left as they are.
+
+  `"line"` and `True` need a sample with an outline or contrast that is seen at the steps. A
+  real strain gradient along the rows also moves the diffracting part of the sample with
+  2theta: `"line"` and `True` take this for a shift of the image and remove it, a fixed shift
+  does not.
 
 ## Output
 

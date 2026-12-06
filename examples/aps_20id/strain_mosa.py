@@ -93,14 +93,20 @@ ROCKING_MOTOR = "samRx"
 # the slope that is measured between the two maps as a check. 0 switches the correction off.
 ROCKING_PER_TWO_THETA = 0.5
 
-# When the objective moves to a new 2theta the image of the sample lands at a slightly
-# different place on the detector (tens of pixels over a scan). A pixel then sees a different
-# part of the sample at each 2theta, which shows as a false strain gradient over the sample.
-# True registers the image of each 2theta step (summed over the mosa scan) to the brightest
-# step and moves the frames back. The log prints the shifts. This needs a sample with an
-# outline or with contrast that is seen at all the steps, set it to False when the shifts in
-# the log make no sense.
-ALIGN_STEPS = True
+# When the objective moves to a new 2theta the image of the sample moves along the rows of the
+# detector. A pixel then sees a different part of the sample at each 2theta, which shows as a
+# false strain gradient along the rows (about 1e-3 over grain 707). The frames of each step
+# are moved back by the shift of its image:
+#   (-3800, 0)   a fixed shift (rows, columns) in pixels per degree of 2theta. The shift is a
+#                property of the instrument: -3800 rows per degree was measured on grain 707
+#                and -3560 on a 10 times smaller grain, on gh2 frames of 2048 x 1500 pixels.
+#   "line"       register the image of each step to the brightest step, fit a straight line
+#                through the shifts and move the steps by the line. The log prints the slope.
+#   True         register each step and move it by its own shift
+#   False        leave the frames as they are
+# "line" and True need a sample with an outline or with contrast that is seen at the steps,
+# and they also remove a real strain gradient along the rows. The log prints the shifts.
+ALIGN_STEPS = (-3800, 0)
 
 # detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
 # (380, 820, 500, 1800) holds grain 707 on the gh2 detector with room for the image shift.
@@ -134,7 +140,7 @@ MIN_INTENSITY = 0.0
 
 # pixels with signal that hang together in a region of fewer pixels than this are left out of
 # the maps and the fit, e.g single pixels of noise away from the grain. 0 keeps all.
-MIN_REGION = 0
+MIN_REGION = 50
 
 # replace results that already exist
 OVERWRITE = False
@@ -154,7 +160,9 @@ for scan_id in SCAN_IDS:
         dset, BACKGROUND, SNR, ROI, STRIPES
     )
     strain_axis = pipeline.strain_axis(dset, STRAIN_MOTOR)
-    step_shifts = pipeline.align_steps(dset, strain_axis) if ALIGN_STEPS else None
+    step_shifts = None
+    if ALIGN_STEPS is not False:
+        step_shifts = pipeline.align_steps(dset, strain_axis, ALIGN_STEPS)
     maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY, MIN_REGION)
     maps["background_mean"] = background_mean
     maps["background_sigma"] = background_sigma
