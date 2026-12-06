@@ -150,9 +150,10 @@ be removed before the strain is computed. `CORRECT_GRADIENT` takes `False` (leav
 default), `True` (fit the ramp over the pixels that hold signal and remove it) or fixed values
 `(per row, per column)`. The false gradient along the rows that comes from the image moving
 with 2theta is removed by `ALIGN_STEPS` (below), and no ramp is needed on top of it: on
-grain 707 a fitted ramp put a gradient of about 1e-4 back in, from the rim of the grain. A fitted ramp also removes a real strain gradient over the field of
-view. To keep that, fit the ramp on a reference scan (e.g an undeformed crystal), read the
-values from the log and enter them as fixed values for the other scans.
+grain 707 a fitted ramp put a gradient of about 1e-4 back in, from the rim of the grain. A
+fitted ramp also removes a real strain gradient over the field of view. To keep that, fit the
+ramp on a reference scan (e.g an undeformed crystal), read the values from the log and enter
+them as fixed values for the other scans.
 
 **Coupling between theta and 2theta.** A strain moves the Bragg angle by
 `delta theta = -strain * tan(theta)`, half of what it moves 2theta. The centre of mass of the
@@ -190,24 +191,32 @@ are set to zero, then the mean background is subtracted.
 - `MIN_REGION = 50` leaves out pixels with signal that hang together in a region of fewer
   than 50 pixels, e.g single pixels of noise away from the grain.
 - `ALIGN_STEPS` (`strain.py` and `strain_mosa.py`): when the objective moves to a new 2theta
-  the image of the sample moves along the rows of the detector, by about 11 pixels per
+  the image of the sample moves along the rows of the detector, by about 14 pixels per
   0.003 degree step. A pixel then sees a different part of the sample at each 2theta, which
-  shows as a false strain gradient along the rows (about 1e-3 over grain 707) and too narrow
+  shows as a false strain gradient along the rows (about 6e-4 over grain 707) and too narrow
   2theta widths. The frames of each step are moved back by the shift of its image. The shifts
   are printed in the log and saved as `step_shifts` in the maps file.
-  - `(-3800, 0)`: a fixed shift (rows, columns) in pixels per degree of 2theta, nothing is
-    measured. The shift is a property of the instrument: -3800 rows per degree was measured
-    on grain 707 and -3560 on a 10 times smaller grain (gh2 frames of 2048 x 1500 pixels).
-  - `"line"`: the image of each 2theta step (summed over the sample rotations) is registered
-    to the brightest step by cross-correlation, a straight line is fitted through the shifts
-    against 2theta and the steps are moved by the line. The log prints the slope, in the form
-    to paste as a fixed shift for other scans.
+  - `(-4650, 0)`: a fixed shift (rows, columns) in pixels per degree of 2theta, nothing is
+    measured. The shift is a property of the instrument: -4650 rows per degree was measured
+    on the structure inside grain 707 (gh2 frames of 2048 x 1500 pixels). With it the strain
+    inside that grain has no gradient along the rows left (below 1e-5).
+  - `"line"`: one shift per degree is fitted to all the 2theta steps together, as the slope
+    that lines up the image of each step (summed over the sample rotations) with the
+    brightest step, and the steps are moved by it. The log prints the slope, in the form to
+    paste as a fixed shift for other scans (-4667 rows per degree on grain 707).
   - `True`: each step is moved by its own registered shift, weak steps take the shift of the
     nearest step that could be registered.
   - `False`: the frames are left as they are.
 
-  `"line"` and `True` need a sample with an outline or contrast that is seen at the steps. A
-  real strain gradient along the rows also moves the diffracting part of the sample with
+  The steps are registered on the fine structure inside the sample, not on its outline: the
+  image is divided by a smoothed copy of itself and a quarter of the height and a tenth of
+  the width of the sample are left out at its edges. The outline is blurred and which part of
+  it diffracts changes with 2theta, on grain 707 it moves by -3800 rows per degree only and
+  leaves a gradient of 8e-5 inside the grain. A sample that is too small for this is
+  registered as a whole image. The rim of the sample in the strain map stays unreliable: a
+  few tens of rows at its top and bottom do not hold all the 2theta steps after the shift.
+
+  A real strain gradient along the rows also moves the diffracting part of the sample with
   2theta: `"line"` and `True` take this for a shift of the image and remove it, a fixed shift
   does not.
 

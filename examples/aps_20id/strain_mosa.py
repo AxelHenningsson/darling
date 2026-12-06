@@ -97,18 +97,20 @@ ROCKING_PER_TWO_THETA = 0.5
 
 # When the objective moves to a new 2theta the image of the sample moves along the rows of the
 # detector. A pixel then sees a different part of the sample at each 2theta, which shows as a
-# false strain gradient along the rows (about 1e-3 over grain 707). The frames of each step
+# false strain gradient along the rows (about 6e-4 over grain 707). The frames of each step
 # are moved back by the shift of its image:
-#   (-3800, 0)   a fixed shift (rows, columns) in pixels per degree of 2theta. The shift is a
-#                property of the instrument: -3800 rows per degree was measured on grain 707
-#                and -3560 on a 10 times smaller grain, on gh2 frames of 2048 x 1500 pixels.
+#   (-4650, 0)   a fixed shift (rows, columns) in pixels per degree of 2theta. The shift is a
+#                property of the instrument: -4650 rows per degree was measured on the
+#                structure inside grain 707 (gh2 frames of 2048 x 1500 pixels), with it the
+#                strain inside the grain has no gradient along the rows left.
 #   "line"       register the image of each step to the brightest step, fit a straight line
 #                through the shifts and move the steps by the line. The log prints the slope.
 #   True         register each step and move it by its own shift
 #   False        leave the frames as they are
-# "line" and True need a sample with an outline or with contrast that is seen at the steps,
-# and they also remove a real strain gradient along the rows. The log prints the shifts.
-ALIGN_STEPS = (-3800, 0)
+# The steps are registered on the structure inside the sample and not on its outline, which is
+# blurred and moves less (-3800 rows per degree on grain 707). "line" and True also remove a
+# real strain gradient along the rows. The log prints the shifts.
+ALIGN_STEPS = (-4650, 0)
 
 # detector region to load, (row_min, row_max, column_min, column_max). None loads all of it.
 # (380, 820, 500, 1800) holds grain 707 on the gh2 detector with room for the image shift.

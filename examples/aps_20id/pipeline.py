@@ -23,9 +23,11 @@ import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.ndimage import (
+    binary_erosion,
     center_of_mass,
     gaussian_filter,
     label,
+    map_coordinates,
     median_filter,
     uniform_filter1d,
 )
@@ -261,7 +263,101 @@ def _image_shift(image, reference):
     return i + di - rows // 2, j + dj - columns // 2
 
 
-def align_steps(dset, axis, mode=True, min_fraction=0.02):
+def _interior_texture(image, min_pixels=2000):
+    """The fine structure inside the sample in an image, without its outline.
+
+    The outline of a grain is not a good mark for where the image is: its edge is blurred and
+    which part of the edge diffracts changes with 2theta. The structure inside the grain is.
+    The image is divided by a smoothed copy of itself, which takes out the outline and the slow
+    shading, and only the part well inside the outline is kept.
+
+    Returns:
+        The texture image (zero outside the interior), or None when the interior is smaller
+        than min_pixels.
+    """
+    smooth = gaussian_filter(image, 2)
+    if not (smooth > 0).any():
+        return None
+    bright = smooth > 0.3 * np.percentile(smooth[smooth > 0], 99)
+    regions, number = label(smooth > 0.3 * np.median(smooth[bright]))
+    if number == 0:
+        return None
+    sizes = np.bincount(regions.ravel())
+    sizes[0] = 0
+    inside = regions == sizes.argmax()
+    rows, columns = np.nonzero(inside)
+    # a quarter of the height and a tenth of the width of the sample are left out at the edges
+    size = [max(5, int(np.ptp(rows) // 4) | 1), max(5, int(np.ptp(columns) // 10) | 1)]
+    core = binary_erosion(inside, structure=np.ones(size, dtype=bool))
+    if core.sum() < min_pixels:
+        return None
+    contrast = gaussian_filter(image, 1.0) / np.maximum(gaussian_filter(image, 12), 1e-9) - 1.0
+    return np.where(core, contrast, 0.0) * gaussian_filter(core.astype(np.float64), 6)
+
+
+def _texture_correlation(image, reference):
+    """The cross-correlation of two texture images around zero shift.
+
+    Returns:
+        The correlation in units of its own spread, of shape=(2 * reach[0] + 1,
+        2 * reach[1] + 1) with zero shift in the middle, and the reach (rows, columns).
+    """
+    a, b = np.fft.rfft2(image), np.fft.rfft2(reference)
+    correlation = np.fft.fftshift(np.fft.irfft2(a * np.conj(b), s=image.shape))
+    centre = np.array(correlation.shape) // 2
+    reach = np.minimum(centre - 1, [image.shape[0] // 4, image.shape[1] // 40])
+    window = correlation[
+        centre[0] - reach[0] : centre[0] + reach[0] + 1,
+        centre[1] - reach[1] : centre[1] + reach[1] + 1,
+    ]
+    return (window - window.mean()) / window.std(), reach
+
+
+def _texture_shift(image, reference):
+    """The shift (rows, columns) between two texture images, searched around zero shift."""
+    window, reach = _texture_correlation(image, reference)
+    i, j = np.unravel_index(np.argmax(window), window.shape)
+
+    def vertex(before, at, after):
+        curvature = before - 2 * at + after
+        return 0.0 if curvature == 0 else 0.5 * (before - after) / curvature
+
+    di = vertex(window[i - 1, j], window[i, j], window[i + 1, j]) if 0 < i < 2 * reach[0] else 0
+    dj = vertex(window[i, j - 1], window[i, j], window[i, j + 1]) if 0 < j < 2 * reach[1] else 0
+    return i + di - reach[0], j + dj - reach[1]
+
+
+def _texture_line(textures, reference, positions):
+    """The image shift per unit of the motor that lines up the textures of all the steps.
+
+    One slope (rows, columns) is searched for all the steps together: the correlation of each
+    step with the reference step is read at the shift that the slope gives it and these are
+    added up. A step that registers badly on its own then adds noise but cannot pull the line.
+
+    Returns:
+        The slope (rows, columns) in pixels per unit of the motor.
+    """
+    steps = [k for k, texture in enumerate(textures) if texture is not None and k != reference]
+    offsets = np.array([positions[k] - positions[reference] for k in steps])
+    windows = []
+    for k in steps:
+        window, reach = _texture_correlation(textures[k], textures[reference])
+        windows.append(window)
+    furthest = np.abs(offsets).max()
+    # a quarter of a pixel at the furthest step along the rows, half a pixel along the columns
+    row_slopes = np.arange(-reach[0], reach[0] + 0.125, 0.25) / furthest
+    column_slopes = np.arange(-reach[1], reach[1] + 0.25, 0.5) / furthest
+    score = np.zeros((len(row_slopes), len(column_slopes)))
+    for window, offset in zip(windows, offsets):
+        coordinates = np.meshgrid(
+            row_slopes * offset + reach[0], column_slopes * offset + reach[1], indexing="ij"
+        )
+        score += map_coordinates(window, coordinates, order=1, mode="nearest")
+    i, j = np.unravel_index(np.argmax(score), score.shape)
+    return np.array([row_slopes[i], column_slopes[j]])
+
+
+def align_steps(dset, axis, mode=True, min_fraction=0.15):
     """Shift the frames of each step of a motor such that the image stays in place, in place.
 
     When the objective is moved to a new 2theta the image of the sample lands at a slightly
@@ -276,7 +372,8 @@ def align_steps(dset, axis, mode=True, min_fraction=0.02):
     - True: the images of the steps (each summed over the other motors) are registered to the
       image of the brightest step by cross-correlation and each step gets its own shift. Steps
       that hold too little signal to be registered get the shift of the nearest step that
-      could be.
+      could be. Only the fine structure inside the sample is used for this, not its outline
+      (see _interior_texture); a sample that is too small for that is registered as a whole.
     - "line": as True, but a straight line is fitted through the shifts against the position
       of the motor and the steps get the shift of the line. This also gives a shift to the
       weak steps at the ends of a scan and removes the scatter of the registration.
@@ -326,19 +423,32 @@ def align_steps(dset, axis, mode=True, min_fraction=0.02):
     elif mode is True or mode == "line":
         shifts = np.zeros((steps, 2))
         known = np.flatnonzero(measured)
-        brightest = images[reference] / images[reference].max()
-        for k in known:
-            shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
+        textures = [_interior_texture(images[k]) if measured[k] else None for k in range(steps)]
+        if textures[reference] is not None:
+            # steps without enough interior are left to the line or to their neighbours
+            measured &= np.array([texture is not None for texture in textures])
+            known = np.flatnonzero(measured)
+            for k in known:
+                shifts[k] = _texture_shift(textures[k], textures[reference])
+            log("the steps are registered on the structure inside the sample, not on its outline")
+        else:
+            brightest = images[reference] / images[reference].max()
+            for k in known:
+                shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
+            log("the sample is too small to register on its inside, the whole image is used")
         registered = shifts.copy()
         if mode == "line" and len(known) >= 3:
-            # weighted by the intensity of the steps, the weak steps register worst
-            slope = np.zeros(2)
-            for i in range(2):
-                slope[i], offset = np.polyfit(
-                    positions[known], registered[known, i], 1, w=np.sqrt(totals[known])
+            if textures[reference] is not None:
+                slope = _texture_line(textures, reference, positions)
+            else:
+                # weighted by the intensity of the steps, the weak steps register worst
+                slope = np.array(
+                    [
+                        np.polyfit(positions[known], registered[known, i], 1, w=totals[known])[0]
+                        for i in range(2)
+                    ]
                 )
-                shifts[:, i] = slope[i] * positions + offset
-            shifts -= shifts[reference]
+            shifts = (positions - positions[reference])[:, None] * slope[None, :]
             residual = registered - shifts
             scatter = (residual[known] - residual[reference]).std(axis=0)
             log(
