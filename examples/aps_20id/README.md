@@ -145,10 +145,12 @@ found by their numbers. The 2theta of each file is read from `instrument/DMS/Zon
 (`obrx`). If each step is written to its own folder, `DATA_DIR` can be a pattern that matches
 all of the folders, `".../gh2/SAMPLE_tth*"`, with `SCAN_IDS = ["all"]`.
 
-**Gradient over the detector.** A linear ramp along the rows and columns of the `obrx` map is
-removed before the strain is computed. `CORRECT_GRADIENT` takes `True` (fit the ramp over the
-pixels that hold signal and remove it), `False` (leave it in) or fixed values
-`(per row, per column)`. A fitted ramp also removes a real strain gradient over the field of
+**Gradient over the detector.** A linear ramp along the rows and columns of the `obrx` map can
+be removed before the strain is computed. `CORRECT_GRADIENT` takes `False` (leave it in, the
+default), `True` (fit the ramp over the pixels that hold signal and remove it) or fixed values
+`(per row, per column)`. The false gradient along the rows that comes from the image moving
+with 2theta is removed by `ALIGN_STEPS` (below), and no ramp is needed on top of it: on
+grain 707 a fitted ramp put a gradient of about 1e-4 back in, from the rim of the grain. A fitted ramp also removes a real strain gradient over the field of
 view. To keep that, fit the ramp on a reference scan (e.g an undeformed crystal), read the
 values from the log and enter them as fixed values for the other scans.
 

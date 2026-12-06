@@ -71,8 +71,10 @@ ENERGY = None
 #   False           leave it in
 #   (1e-6, -2e-6)   remove this gradient (units of the strain motor per pixel, along the rows
 #                   and along the columns), e.g the values fitted on a reference scan
-# NOTE: a fitted gradient also removes a real strain gradient over the field of view.
-CORRECT_GRADIENT = True
+# NOTE: a fitted gradient also removes a real strain gradient over the field of view. With
+# ALIGN_STEPS on, the false gradient from the moving image is already gone: on grain 707 a
+# fitted gradient then put a ramp of about 1e-4 back in, from the rim of the grain.
+CORRECT_GRADIENT = False
 
 # the 2theta that is taken as zero strain: "centre" for the centre of the scanned 2theta
 # range, "median" for the median over the sample, or a position of the 2theta motor.
