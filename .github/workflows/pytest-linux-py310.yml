@@ -13,11 +13,11 @@ jobs:
       max-parallel: 5
 
     steps:
-    - uses: actions/checkout@v2
-    - name: Set up Python 3.10.13
-      uses: actions/setup-python@v2
+    - uses: actions/checkout@v4
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v5
       with:
-        python-version: 3.10.13
+        python-version: "3.10"
     - name: Install dependencies
       run: |
         python --version
@@ -32,4 +32,8 @@ jobs:
     - name: Test with pytest
       run: |
         pip install pytest
-        pytest
+        pytest 2>&1 | tee pytest.log
+        status=${PIPESTATUS[0]}
+        # show the failed tests in the summary of the run
+        grep -E "^(FAILED|ERROR) " pytest.log | head -20 | while read -r line; do echo "::error::$line"; done
+        exit $status

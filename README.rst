@@ -72,6 +72,50 @@ For example, it is possible to segment per-pixel peaks and extract features from
 
 for more examples see the externally hosted documentation at https://axelhenningsson.github.io/darling/
 
+Single Gaussian on a 2D mosaicity scan
+------------------------------------------------
+
+Fit a correlated Gaussian peak with a constant background at every detector
+pixel. To compare relative widths across the domains map, smooth every pixel
+with the same motor-space kernel and report the fitted combined FWHM in degrees.
+
+.. code-block:: python
+
+   import numpy as np
+   import matplotlib.pyplot as plt
+   from darling import filters, io, properties
+
+   _, data, motors = io.assets.domains("1.1")
+   sigma = 0.5  # motor steps on each axis
+   smoothed = filters.gaussian_filter(data.astype(np.float64), sigma=sigma, axis=(0, 1))
+   fit = properties.curvefit.fit_2D_gaussian(smoothed, motors, tolerance=1e-5)
+   fwhm = properties.curvefit.combined_fwhm(fit)
+   plt.imshow(fwhm, vmin=0)
+   plt.colorbar(label="Fitted combined FWHM (degrees)")
+   plt.show()
+
+Adam jointly fits the Gaussian and one constant background per detector
+pixel. Peak amplitude is height above that background. Pass
+``return_background=True`` to receive ``fit, background``. The background
+coefficients are ``[0, 0, offset]`` in motor coordinates. The seven entries of ``fit`` are the
+amplitude, two centers, two marginal sigmas, correlation and validity flag.
+
+A preliminary plane provides the signal used to initialize the peak and set
+the residual weights. By default, each residual is weighted by that signal
+divided by its maximum, with a minimum weight of 0.2. ``weight_power`` raises
+that weight to the specified power (default 1). ``tolerance`` is the absolute
+target for the weighted mean squared residual in peak-height units (default
+``1e-3``). The example uses ``1e-5`` because stopping early can bias the fitted
+width, especially when the peak is close to the kernel width.
+
+``combined_fwhm(fit)`` combines the two fitted marginal widths directly,
+including any broadening from smoothing. Use the same smoothing settings
+when comparing maps. Widths far beyond the sampled motor range are poorly
+constrained. To estimate an intrinsic width on a nearly uniform grid, pass
+``motors`` and ``smoothing_sigma=sigma`` explicitly. That optional calculation
+subtracts the kernel covariance and returns NaN for peaks unresolved in either
+principal direction. It assumes the peak is well inside the scan.
+
 Installation
 ------------------------------------------------
 From source the key is simply to clone and pip install
