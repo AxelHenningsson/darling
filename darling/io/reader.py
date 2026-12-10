@@ -490,8 +490,8 @@ class APSScan(Reader):
         elif len(grid) == 1 and frames_per_position == 1:
             # the frames of a 1D scan are simply sorted by the motor position
             destination = np.empty(number_of_frames, dtype=int)
-            destination[np.argsort(self.config.positions[0], kind="stable")] = np.arange(
-                number_of_frames
+            destination[np.argsort(self.config.positions[0], kind="stable")] = (
+                np.arange(number_of_frames)
             )
         else:
             # each frame is sent to the grid point that is closest to its motor positions.

@@ -41,17 +41,25 @@ FRAMES_PER_POSITION = None
 ROI = None
 
 # how to remove the background:
+#   "scan"      level and noise of each pixel from its own values over the scan: far more
+#               frames than the dark files hold, and it includes what the beam adds. Each
+#               pixel must diffract in less than about a third of the frames
 #   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
 #   "estimate"  estimate the noise from the scan itself (needs sparse diffraction signal)
 #   "auto"      "dark" when dark files exist, else "estimate"
 #   "none"      leave the data as it is (e.g the photon counting lambda detector)
-BACKGROUND = "auto"
+BACKGROUND = "scan"
 
 # remove the offset of each detector row in each frame before the noise is thresholded. The
 # rows of the gh2 camera shift up and down together from frame to frame, which is a large part
 # of the noise of a weak signal. The offset is the median of the row, so the signal must fill
 # less than half of the width of the detector (or of the ROI) for this.
 STRIPES = False
+
+# average this many detector rows (the direction along the beam) before the noise is
+# thresholded. The line beam smears a point of the sample over about ten rows of the gh2
+# camera, so 8 rows costs no resolution and lowers the noise by about a factor 1.7. 0 for none.
+SMOOTH_ROWS = 8
 
 # readouts with a signal to noise ratio below these are set to zero, (primary, secondary).
 # see darling.filters.snr_threshold
@@ -87,7 +95,7 @@ for scan_id in SCAN_IDS:
     # load, clean and analyse
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 2, FRAMES_PER_POSITION)
     background_mean, background_sigma = pipeline.remove_background(
-        dset, BACKGROUND, SNR, ROI, STRIPES
+        dset, BACKGROUND, SNR, ROI, STRIPES, SMOOTH_ROWS
     )
     maps = pipeline.analyse(dset, K, FIT, MIN_INTENSITY, MIN_REGION)
     maps["background_mean"] = background_mean
@@ -102,7 +110,12 @@ for scan_id in SCAN_IDS:
 
     motors = [pipeline.motor_label(dset, 0), pipeline.motor_label(dset, 1)]
     panels = [
-        dict(image=maps["intensity"], title="summed intensity", cmap="magma", label="counts"),
+        dict(
+            image=maps["intensity"],
+            title="summed intensity",
+            cmap="magma",
+            label="counts",
+        ),
         dict(
             image=pipeline.masked(maps["com"][..., 0], mask),
             title=f"centre of mass {motors[0]}",
@@ -115,7 +128,9 @@ for scan_id in SCAN_IDS:
             cmap="viridis",
             label="degrees",
         ),
-        dict(image=rgb, title=f"mosaicity ({motors[0]}, {motors[1]})", colorkey=colorkey),
+        dict(
+            image=rgb, title=f"mosaicity ({motors[0]}, {motors[1]})", colorkey=colorkey
+        ),
     ]
 
     maps["scan_intensity"] = pipeline.scan_intensity(dset, mask)

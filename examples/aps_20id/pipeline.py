@@ -39,6 +39,11 @@ SAMPLE_STAGE = "instrument/SMS"
 
 
 def log(message):
+    """Print a message with the time of day in front.
+
+    Args:
+        message (:obj:`str`): The message to print.
+    """
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
@@ -81,20 +86,74 @@ def load(data_dir, scan_id, motors, roi, ndim, frames_per_position=None):
             if info["positions"] == "mean"
             else "a straight line through its readback, which does not change steadily"
         )
-        log(f"the steps of {motor} were found from {info['motor']}, its positions are {how}")
+        log(
+            f"the steps of {motor} were found from {info['motor']}, its positions are {how}"
+        )
         axis = dset.scan_params["motor_names"].index(motor)
         values = np.unique(dset.motors[axis])
-        log(f"{os.path.basename(motor)} positions: {np.array2string(values, precision=6)}")
-    log(f"data shape {dset.data.shape}, {dset.data.dtype}, {dset.data.nbytes / 1e9:.2f} GB")
+        log(
+            f"{os.path.basename(motor)} positions: {np.array2string(values, precision=6)}"
+        )
+    log(
+        f"data shape {dset.data.shape}, {dset.data.dtype}, {dset.data.nbytes / 1e9:.2f} GB"
+    )
     return dset
 
 
-def remove_background(dset, mode, snr, roi, stripes=False):
+def scan_background(data, low=0.15, high=0.60, chunk=64):
+    """Background and noise of each pixel from its own values over the scan.
+
+    A pixel diffracts in a small share of the frames of a scan. Its other frames measure its
+    background with the beam on, in many more frames than the dark files hold. The values of
+    each pixel are sorted and the ones between the quantiles low and high are used, so the
+    frames where the pixel diffracts do not count. The mean and the standard deviation of that
+    band are converted to those of the full distribution, taken as a normal one.
+
+    Args:
+        data (:obj:`numpy.ndarray`): The frames, of shape=(rows, columns, ...).
+        low (:obj:`float`): Lower quantile of the band.
+        high (:obj:`float`): Upper quantile of the band. Must be below the share of frames in
+            which a pixel does not diffract.
+        chunk (:obj:`int`): Number of detector rows that are sorted at a time.
+
+    Returns:
+        :obj:`tuple` of :obj:`numpy.ndarray`: The mean and the standard deviation of the
+            background, both of shape=(rows, columns).
+    """
+    frames = data.reshape(*data.shape[:2], -1)
+    n = frames.shape[2]
+    first, last = int(low * n), max(int(high * n), int(low * n) + 2)
+    # the same band of a standard normal distribution gives the conversion factors
+    normal = np.sort(
+        np.random.default_rng(0).standard_normal(400 * n).reshape(400, n), axis=1
+    )
+    band = normal[:, first:last]
+    shift, scale = band.mean(), band.std(axis=1).mean()
+    mean = np.zeros(frames.shape[:2], dtype=np.float64)
+    sigma = np.zeros(frames.shape[:2], dtype=np.float64)
+    for start in range(0, frames.shape[0], chunk):
+        values = np.sort(frames[start : start + chunk].astype(np.float32), axis=2)[
+            ..., first:last
+        ]
+        sigma[start : start + chunk] = values.std(axis=2) / scale
+        mean[start : start + chunk] = (
+            values.mean(axis=2) - shift * sigma[start : start + chunk]
+        )
+    return mean, sigma
+
+
+def remove_background(dset, mode, snr, roi, stripes=False, smooth_rows=0):
     """Threshold the noise and subtract the background, in place.
 
     Args:
         dset (:obj:`darling.DataSet`): The data set to clean.
-        mode (:obj:`str`): One of "dark", "estimate", "auto" or "none".
+        mode (:obj:`str`): One of "scan", "dark", "estimate", "auto" or "none". "scan" takes
+            the background of each pixel from its own values over the scan, see
+            :func:`scan_background`. It needs each pixel to diffract in less than about a
+            third of the frames.
+        smooth_rows (:obj:`int`): Average this many detector rows (the direction along the
+            beam) before the noise is thresholded. The line beam smears a point of the sample
+            over about ten rows of the gh2 camera, so up to 8 rows costs no resolution.
         snr (:obj:`tuple` of :obj:`float`): Primary and secondary signal to noise threshold.
         roi (:obj:`tuple` of :obj:`int`): The detector roi that the data was loaded with.
         stripes (:obj:`bool`): Remove the offset of each detector row in each frame before
@@ -123,7 +182,14 @@ def remove_background(dset, mode, snr, roi, stripes=False):
         mean, sigma = mean * repeats, sigma * np.sqrt(repeats)
         log(f"background: mean of the dark frames in {len(dark_files)} dark file(s)")
         names = [os.path.basename(f) for f in dark_files]
-        log(f"background: darks from {', '.join(names[:4])}{' ...' if len(names) > 4 else ''}")
+        log(
+            f"background: darks from {', '.join(names[:4])}{' ...' if len(names) > 4 else ''}"
+        )
+    elif mode == "scan":
+        mean, sigma = scan_background(dset.data)
+        log(
+            "background: level and noise of each pixel from its own values over the scan"
+        )
     elif mode == "estimate":
         mean, sigma = darling.properties.estimate_white_noise(dset.data)
         log("background: white noise estimated from the scan itself")
@@ -143,7 +209,28 @@ def remove_background(dset, mode, snr, roi, stripes=False):
             if frames.dtype.kind in "ui":
                 offset = np.round(offset)
             frames[..., i] = np.clip(frames[..., i] - offset[:, None], 0, limit)
-        log(f"removed the offsets of the detector rows, {spread.mean():.1f} counts (rms)")
+        log(
+            f"removed the offsets of the detector rows, {spread.mean():.1f} counts (rms)"
+        )
+
+    if smooth_rows and smooth_rows > 1:
+        frames = dset.data.reshape(*dset.data.shape[:2], -1)
+        limit = np.iinfo(frames.dtype).max if frames.dtype.kind in "ui" else np.inf
+        before, after = [], []
+        for i in range(frames.shape[2]):
+            residual = frames[..., i].astype(np.float32) - mean
+            smooth = uniform_filter1d(
+                residual, int(smooth_rows), axis=0, mode="nearest"
+            )
+            if i % max(1, frames.shape[2] // 20) == 0:
+                before.append(_robust_sigma(residual[::4, ::4] / sigma[::4, ::4]))
+                after.append(_robust_sigma(smooth[::4, ::4] / sigma[::4, ::4]))
+            frames[..., i] = np.clip(np.round(smooth + mean), 0, limit)
+        gain = float(np.mean(before) / max(np.mean(after), 1e-6))
+        sigma = sigma / gain
+        log(
+            f"averaged {int(smooth_rows)} detector rows, noise lower by a factor {gain:.2f}"
+        )
 
     darling.filters.snr_threshold(
         dset.data,
@@ -195,7 +282,9 @@ def analyse(dset, k, fit, min_intensity, min_region=0):
         sizes = np.bincount(regions.ravel())
         sizes[0] = 0
         maps["mask"] = sizes[regions] >= min_region
-        log(f"{np.sum(sizes >= min_region)} of the {number} regions with signal are kept")
+        log(
+            f"{np.sum(sizes >= min_region)} of the {number} regions with signal are kept"
+        )
     log(f"{100 * maps['mask'].mean():.1f} % of the pixels hold signal")
 
     com, covariance = darling.properties.moments(data, motors)
@@ -253,13 +342,17 @@ def _image_shift(image, reference):
     i, j = np.unravel_index(np.argmax(correlation), correlation.shape)
 
     def vertex(before, at, after):
-        # the top of the parabola through three points, for a fraction of a pixel
+        """Offset of the top of the parabola through three points, in fractions of a pixel."""
         curvature = before - 2 * at + after
         return 0.0 if curvature == 0 else 0.5 * (before - after) / curvature
 
     rows, columns = correlation.shape
-    di = vertex(correlation[i - 1, j], correlation[i, j], correlation[(i + 1) % rows, j])
-    dj = vertex(correlation[i, j - 1], correlation[i, j], correlation[i, (j + 1) % columns])
+    di = vertex(
+        correlation[i - 1, j], correlation[i, j], correlation[(i + 1) % rows, j]
+    )
+    dj = vertex(
+        correlation[i, j - 1], correlation[i, j], correlation[i, (j + 1) % columns]
+    )
     return i + di - rows // 2, j + dj - columns // 2
 
 
@@ -291,7 +384,9 @@ def _interior_texture(image, min_pixels=2000):
     core = binary_erosion(inside, structure=np.ones(size, dtype=bool))
     if core.sum() < min_pixels:
         return None
-    contrast = gaussian_filter(image, 1.0) / np.maximum(gaussian_filter(image, 12), 1e-9) - 1.0
+    contrast = (
+        gaussian_filter(image, 1.0) / np.maximum(gaussian_filter(image, 12), 1e-9) - 1.0
+    )
     return np.where(core, contrast, 0.0) * gaussian_filter(core.astype(np.float64), 6)
 
 
@@ -319,11 +414,20 @@ def _texture_shift(image, reference):
     i, j = np.unravel_index(np.argmax(window), window.shape)
 
     def vertex(before, at, after):
+        """Offset of the top of the parabola through three points, in fractions of a pixel."""
         curvature = before - 2 * at + after
         return 0.0 if curvature == 0 else 0.5 * (before - after) / curvature
 
-    di = vertex(window[i - 1, j], window[i, j], window[i + 1, j]) if 0 < i < 2 * reach[0] else 0
-    dj = vertex(window[i, j - 1], window[i, j], window[i, j + 1]) if 0 < j < 2 * reach[1] else 0
+    di = (
+        vertex(window[i - 1, j], window[i, j], window[i + 1, j])
+        if 0 < i < 2 * reach[0]
+        else 0
+    )
+    dj = (
+        vertex(window[i, j - 1], window[i, j], window[i, j + 1])
+        if 0 < j < 2 * reach[1]
+        else 0
+    )
     return i + di - reach[0], j + dj - reach[1]
 
 
@@ -337,7 +441,11 @@ def _texture_line(textures, reference, positions):
     Returns:
         The slope (rows, columns) in pixels per unit of the motor.
     """
-    steps = [k for k, texture in enumerate(textures) if texture is not None and k != reference]
+    steps = [
+        k
+        for k, texture in enumerate(textures)
+        if texture is not None and k != reference
+    ]
     offsets = np.array([positions[k] - positions[reference] for k in steps])
     windows = []
     for k in steps:
@@ -350,7 +458,9 @@ def _texture_line(textures, reference, positions):
     score = np.zeros((len(row_slopes), len(column_slopes)))
     for window, offset in zip(windows, offsets):
         coordinates = np.meshgrid(
-            row_slopes * offset + reach[0], column_slopes * offset + reach[1], indexing="ij"
+            row_slopes * offset + reach[0],
+            column_slopes * offset + reach[1],
+            indexing="ij",
         )
         score += map_coordinates(window, coordinates, order=1, mode="nearest")
     i, j = np.unravel_index(np.argmax(score), score.shape)
@@ -414,7 +524,9 @@ def align_steps(dset, axis, mode=True, min_fraction=0.15):
     if fixed:
         slope = np.asarray(mode, dtype=np.float64)
         if slope.shape != (2,):
-            raise ValueError("The fixed image shift is (rows, columns) in pixels per unit")
+            raise ValueError(
+                "The fixed image shift is (rows, columns) in pixels per unit"
+            )
         shifts = (positions - positions[reference])[:, None] * slope[None, :]
         log(
             f"fixed image shift of {slope[0]:.0f} rows and {slope[1]:.0f} columns "
@@ -423,19 +535,25 @@ def align_steps(dset, axis, mode=True, min_fraction=0.15):
     elif mode is True or mode == "line":
         shifts = np.zeros((steps, 2))
         known = np.flatnonzero(measured)
-        textures = [_interior_texture(images[k]) if measured[k] else None for k in range(steps)]
+        textures = [
+            _interior_texture(images[k]) if measured[k] else None for k in range(steps)
+        ]
         if textures[reference] is not None:
             # steps without enough interior are left to the line or to their neighbours
             measured &= np.array([texture is not None for texture in textures])
             known = np.flatnonzero(measured)
             for k in known:
                 shifts[k] = _texture_shift(textures[k], textures[reference])
-            log("the steps are registered on the structure inside the sample, not on its outline")
+            log(
+                "the steps are registered on the structure inside the sample, not on its outline"
+            )
         else:
             brightest = images[reference] / images[reference].max()
             for k in known:
                 shifts[k] = _image_shift(images[k] / images[k].max(), brightest)
-            log("the sample is too small to register on its inside, the whole image is used")
+            log(
+                "the sample is too small to register on its inside, the whole image is used"
+            )
         registered = shifts.copy()
         if mode == "line" and len(known) >= 3:
             if textures[reference] is not None:
@@ -444,7 +562,9 @@ def align_steps(dset, axis, mode=True, min_fraction=0.15):
                 # weighted by the intensity of the steps, the weak steps register worst
                 slope = np.array(
                     [
-                        np.polyfit(positions[known], registered[known, i], 1, w=totals[known])[0]
+                        np.polyfit(
+                            positions[known], registered[known, i], 1, w=totals[known]
+                        )[0]
                         for i in range(2)
                     ]
                 )
@@ -456,14 +576,20 @@ def align_steps(dset, axis, mode=True, min_fraction=0.15):
                 f"columns, the registered steps scatter by {scatter[0]:.1f} rows and "
                 f"{scatter[1]:.1f} columns around this line"
             )
-            log(f"to use this for other scans: ALIGN_STEPS = ({slope[0]:.0f}, {slope[1]:.0f})")
+            log(
+                f"to use this for other scans: ALIGN_STEPS = ({slope[0]:.0f}, {slope[1]:.0f})"
+            )
         else:
             if mode == "line":
-                log("fewer than 3 steps could be registered, each step keeps its own shift")
+                log(
+                    "fewer than 3 steps could be registered, each step keeps its own shift"
+                )
             for k in np.flatnonzero(~measured):
                 shifts[k] = shifts[known[np.argmin(np.abs(known - k))]]
     else:
-        raise ValueError(f'ALIGN_STEPS is True, False, "line" or (rows, columns), not {mode!r}')
+        raise ValueError(
+            f'ALIGN_STEPS is True, False, "line" or (rows, columns), not {mode!r}'
+        )
 
     rows, columns = data.shape[:2]
     for k in range(steps):
@@ -471,15 +597,25 @@ def align_steps(dset, axis, mode=True, min_fraction=0.15):
         if dr == 0 and dc == 0:
             continue
         moved = np.zeros_like(data[:, :, k])
-        source = data[max(-dr, 0) : rows - max(dr, 0), max(-dc, 0) : columns - max(dc, 0), k]
-        moved[max(dr, 0) : rows - max(-dr, 0), max(dc, 0) : columns - max(-dc, 0)] = source
+        source = data[
+            max(-dr, 0) : rows - max(dr, 0), max(-dc, 0) : columns - max(dc, 0), k
+        ]
+        moved[max(dr, 0) : rows - max(-dr, 0), max(dc, 0) : columns - max(-dc, 0)] = (
+            source
+        )
         data[:, :, k] = moved
-    log(f"image shift at each step of {motor}, relative to step {reference} (rows, columns):")
+    log(
+        f"image shift at each step of {motor}, relative to step {reference} (rows, columns):"
+    )
     for k in range(steps):
         note = ""
         if not fixed and not measured[k]:
             note = "  (too weak to register"
-            note += ", from the line)" if mode == "line" else ", taken from the nearest step)"
+            note += (
+                ", from the line)"
+                if mode == "line"
+                else ", taken from the nearest step)"
+            )
         log(f"  step {k}: {shifts[k, 0]:+6.1f} {shifts[k, 1]:+6.1f}{note}")
     return shifts
 
@@ -585,7 +721,9 @@ def bragg_two_theta(dset, unit_cell, hkl, energy=None):
         if energy is None:
             raise ValueError("No energy is stored in the scan file, set ENERGY")
     wavelength = darling.diffraction.energy_to_wavelength(energy)
-    spacing = darling.crystal.lattice_spacing(np.asarray(unit_cell, float), np.asarray(hkl))
+    spacing = darling.crystal.lattice_spacing(
+        np.asarray(unit_cell, float), np.asarray(hkl)
+    )
     two_theta = 2 * np.degrees(np.arcsin(wavelength / (2 * spacing)))
     log(
         f"reflection {tuple(hkl)}: d = {spacing:.5f} A, energy = {energy:.4f} keV, "
@@ -594,7 +732,9 @@ def bragg_two_theta(dset, unit_cell, hkl, energy=None):
     return float(two_theta)
 
 
-def strain_free_rocking_angle(com_rocking, delta_two_theta, mask, rocking_per_two_theta=0.5):
+def strain_free_rocking_angle(
+    com_rocking, delta_two_theta, mask, rocking_per_two_theta=0.5
+):
     """Remove the strain from the centre of mass map of the rocking angle (theta).
 
     A strain moves the Bragg angle by delta theta = -strain * tan(theta) and the scattering
@@ -629,7 +769,9 @@ def measured_slope(com_rocking, delta_two_theta, mask):
     return float(np.polyfit(delta_two_theta[good], com_rocking[good], 1)[0])
 
 
-def correct_two_theta(com, strain_axis, coupling_axes, mask, coupling=True, gradient=True):
+def correct_two_theta(
+    com, strain_axis, coupling_axes, mask, coupling=True, gradient=True
+):
     """Remove the coupling to other motors and the gradient over the detector from the
     centre of mass map of the motor that measures the scattering angle (2theta).
 
@@ -686,7 +828,9 @@ def correct_two_theta(com, strain_axis, coupling_axes, mask, coupling=True, grad
     if not isinstance(coupling, bool):
         coupling_values = np.atleast_1d(np.asarray(coupling, dtype=np.float64))
         if len(coupling_values) != len(coupled):
-            raise ValueError(f"Expected {len(coupled)} coupling value(s) but got {coupling}")
+            raise ValueError(
+                f"Expected {len(coupled)} coupling value(s) but got {coupling}"
+            )
         fixed += sum(c * term for c, term in zip(coupling_values, coupled))
     if not isinstance(gradient, bool):
         gradient_values = np.asarray(gradient, dtype=np.float64)
@@ -697,7 +841,9 @@ def correct_two_theta(com, strain_axis, coupling_axes, mask, coupling=True, grad
     if len(terms) > 0:
         keep = good.copy()
         for _ in range(4):
-            design = np.column_stack([np.ones(keep.sum())] + [term[keep] for term in terms])
+            design = np.column_stack(
+                [np.ones(keep.sum())] + [term[keep] for term in terms]
+            )
             solution = np.linalg.lstsq(design, (target - fixed)[keep], rcond=None)[0]
             model = solution[0] + sum(c * term for c, term in zip(solution[1:], terms))
             residual = target - fixed - model
@@ -711,7 +857,9 @@ def correct_two_theta(com, strain_axis, coupling_axes, mask, coupling=True, grad
             gradient_values = np.array(fitted)
 
     correction = sum(c * term for c, term in zip(coupling_values, coupled))
-    correction = correction + gradient_values[0] * ramp[0] + gradient_values[1] * ramp[1]
+    correction = (
+        correction + gradient_values[0] * ramp[0] + gradient_values[1] * ramp[1]
+    )
     coefficients = dict(
         coupling=[float(c) for c in coupling_values],
         gradient=[float(g) for g in gradient_values],
@@ -788,7 +936,9 @@ def check_output(out_dir, name, overwrite):
     for ending in (".dar5", "_maps.h5"):
         path = os.path.join(out_dir, name + ending)
         if os.path.exists(path) and not overwrite:
-            raise FileExistsError(f"{path} already exists, set OVERWRITE = True to replace it")
+            raise FileExistsError(
+                f"{path} already exists, set OVERWRITE = True to replace it"
+            )
 
 
 def save(dset, maps, settings, out_dir, name, overwrite):
@@ -843,7 +993,9 @@ def figure(panels, path, suptitle=None):
         path (:obj:`str`): The png file to write.
         suptitle (:obj:`str`): Title of the figure.
     """
-    fig, axes = plt.subplots(1, len(panels), figsize=(5.2 * len(panels), 4.6), squeeze=False)
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(5.2 * len(panels), 4.6), squeeze=False
+    )
     for ax, panel in zip(axes[0], panels):
         image = panel["image"]
         if image.ndim == 3:
@@ -931,17 +1083,23 @@ def scan_figure(dset, intensity, path, suptitle=None):
         ax.grid(alpha=0.3)
     else:
         pairs = [(0, 1)] if ndim == 2 else [(0, 1), (0, 2), (1, 2)]
-        fig, axes = plt.subplots(1, len(pairs), figsize=(5.6 * len(pairs), 4.6), squeeze=False)
+        fig, axes = plt.subplots(
+            1, len(pairs), figsize=(5.6 * len(pairs), 4.6), squeeze=False
+        )
         for ax, (a, b) in zip(axes[0], pairs):
             other = tuple(axis for axis in range(ndim) if axis not in (a, b))
             image = intensity.sum(axis=other) if other else intensity
-            im = ax.pcolormesh(positions[a], positions[b], image.T, cmap="magma", shading="nearest")
+            im = ax.pcolormesh(
+                positions[a], positions[b], image.T, cmap="magma", shading="nearest"
+            )
             ax.set_xlabel(labels[a])
             ax.set_ylabel(labels[b])
             ax.ticklabel_format(useOffset=False)
             if other:
                 ax.set_title(f"summed over {labels[other[0]]}")
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="summed intensity (counts)")
+            fig.colorbar(
+                im, ax=ax, fraction=0.046, pad=0.03, label="summed intensity (counts)"
+            )
     if suptitle:
         fig.suptitle(suptitle)
     fig.tight_layout()
@@ -972,10 +1130,14 @@ def _deviation(values):
     """Values minus their median, in units of their scatter (not changed by a few outliers)."""
     values = np.asarray(values, dtype=np.float64)
     sigma = _robust_sigma(values[np.isfinite(values)])
-    return np.nan_to_num((values - np.nanmedian(values)) / (sigma if sigma > 0 else 1.0))
+    return np.nan_to_num(
+        (values - np.nanmedian(values)) / (sigma if sigma > 0 else 1.0)
+    )
 
 
-def smoothed_frames(dset, mode="auto", roi=None, binning=4, smooth=30.0, median=3, stripes=True):
+def smoothed_frames(
+    dset, mode="auto", roi=None, binning=4, smooth=30.0, median=3, stripes=True
+):
     """The frames of a scan with the noise of the single pixels taken away.
 
     The data set must hold the data as it was loaded, without the background removed. Each
@@ -1005,15 +1167,21 @@ def smoothed_frames(dset, mode="auto", roi=None, binning=4, smooth=30.0, median=
 
     dark = 0.0
     if mode in ("auto", "dark") and len(reader.config.get_dark_files(scan_id)) > 0:
-        dark = reader.dark(scan_id, roi=roi) * dset.scan_params.get("frames_per_position", 1)
+        dark = reader.dark(scan_id, roi=roi) * dset.scan_params.get(
+            "frames_per_position", 1
+        )
         log("background: subtracted the mean of the dark frames")
     elif mode == "dark":
-        raise FileNotFoundError(f"BACKGROUND = 'dark' but scan {scan_id} has no dark files")
+        raise FileNotFoundError(
+            f"BACKGROUND = 'dark' but scan {scan_id} has no dark files"
+        )
     else:
         log("background: no dark frames are subtracted")
 
     stack = np.empty((frames, rows, columns), dtype=np.float32)
-    log(f"smoothing {frames} frames to {rows} x {columns} pixels, {stack.nbytes / 1e9:.2f} GB")
+    log(
+        f"smoothing {frames} frames to {rows} x {columns} pixels, {stack.nbytes / 1e9:.2f} GB"
+    )
     for i in range(frames):
         frame = data[..., i].astype(np.float32) - dark
         if median and median > 1:
@@ -1116,7 +1284,9 @@ def frame_signal(
     # around it.
     centre = np.median(stack, axis=0)
     sigma = 1.4826 * np.median(np.abs(stack - centre), axis=0)
-    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(np.float32)
+    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(
+        np.float32
+    )
     sigma = np.maximum(sigma, max(0.1 * np.median(sigma), 1e-12))
     stack -= centre
     stack /= sigma
@@ -1167,9 +1337,12 @@ def frame_signal(
     threshold = location - scale * np.log(-np.log1p(-false_alarm) / frames)
 
     def metric(name, unit, numbers, group, found=None, two_sided=False, low=False):
+        """One metric over the frames of a scan, with the frames in which it stands out."""
         deviation = _deviation(numbers)
         if found is None:
-            signed = np.abs(deviation) if two_sided else (-deviation if low else deviation)
+            signed = (
+                np.abs(deviation) if two_sided else (-deviation if low else deviation)
+            )
             found = signed > detection
         return {
             "name": name,
@@ -1193,9 +1366,13 @@ def frame_signal(
 
     # metrics of one group measure the same thing in different ways
     metrics = [
-        metric("distance of the maximum from its usual place", "pixels", distance, "place"),
+        metric(
+            "distance of the maximum from its usual place", "pixels", distance, "place"
+        ),
         metric("row of the maximum", "pixels", track_row, "place", two_sided=True),
-        metric("column of the maximum", "pixels", track_column, "place", two_sided=True),
+        metric(
+            "column of the maximum", "pixels", track_column, "place", two_sided=True
+        ),
         metric(names[0], "sigma", peak, "pixel", found=peak > threshold),
         metric(
             "distance of the most significant pixel to the next frame",
@@ -1340,13 +1517,20 @@ def frames_figure(x, xlabel, stack, strongest, extent, path, suptitle=None, pane
     frames = range(first, min(first + panels, len(stack)))
     columns = min(4, len(frames))
     rows = int(np.ceil(len(frames) / columns))
-    fig, axes = plt.subplots(rows, columns, figsize=(4.6 * columns, 3.7 * rows), squeeze=False)
+    fig, axes = plt.subplots(
+        rows, columns, figsize=(4.6 * columns, 3.7 * rows), squeeze=False
+    )
     for ax in axes.ravel():
         ax.set_visible(False)
     for ax, i in zip(axes.ravel(), frames):
         ax.set_visible(True)
         im = ax.imshow(
-            stack[i], cmap="magma", vmin=-2, vmax=8, extent=extent, interpolation="nearest"
+            stack[i],
+            cmap="magma",
+            vmin=-2,
+            vmax=8,
+            extent=extent,
+            interpolation="nearest",
         )
         ax.set_title(f"{xlabel} = {x[i]:.6g}", fontsize=10)
         ax.tick_params(labelsize=7)
@@ -1436,11 +1620,15 @@ def weak_signal(stack, width=1):
     if width > 1:
         # the first and the last frames have fewer neighbours to average with
         stack[:] = uniform_filter1d(stack, width, axis=0, mode="constant")
-        stack /= uniform_filter1d(np.ones(frames), width, mode="constant")[:, None, None]
+        stack /= uniform_filter1d(np.ones(frames), width, mode="constant")[
+            :, None, None
+        ]
     # a scan has too few frames to know the noise of one pixel well, so it is averaged over
     # the pixels around it.
     sigma = 1.4826 * np.median(np.abs(stack - np.median(stack, axis=0)), axis=0)
-    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(np.float32)
+    sigma = np.sqrt(gaussian_filter(sigma.astype(np.float64) ** 2, 10)).astype(
+        np.float32
+    )
     sigma = np.maximum(sigma, max(0.1 * np.median(sigma), 1e-12))
     return stack, sigma, background
 
@@ -1523,7 +1711,9 @@ def curve_figure(x, xlabel, curve, noise, fit, fwhm, path, suptitle=None):
     """Write the curve of the signal over the scan, with its Gaussian fit, to a png file."""
     fig, ax = plt.subplots(figsize=(6.6, 4.6))
     ax.axhline(0, color="0.6", linewidth=0.8)
-    ax.errorbar(x, curve, yerr=noise, fmt="o", color="tab:blue", markersize=4, capsize=2)
+    ax.errorbar(
+        x, curve, yerr=noise, fmt="o", color="tab:blue", markersize=4, capsize=2
+    )
     if np.isfinite(fwhm):
         ax.plot(x, fit, "-", color="tab:red", label=f"Gaussian fit, FWHM {fwhm:.4g}")
         ax.legend(frameon=False)
@@ -1578,7 +1768,9 @@ def load_result(maps_file, roi=None):
             if key in f:
                 result[key] = f[key][window]
         result["motors"] = f["motors"][()]
-        result["labels"] = [short_motor_name(p) for p in json.loads(f.attrs["motor_names"])]
+        result["labels"] = [
+            short_motor_name(p) for p in json.loads(f.attrs["motor_names"])
+        ]
         result["settings"] = json.loads(f.attrs["settings"])
         strain = json.loads(f.attrs.get("strain_correction_parameters", "{}"))
         result["two_theta"] = strain.get("two_theta")
@@ -1604,7 +1796,9 @@ def pixel_gaussians(result, centre="auto", min_intensity=0.0):
     ndim = result["motors"].shape[0]
     has_fit = "fit" in result and ndim in (1, 2)
     if centre == "fit" and not has_fit:
-        raise ValueError("No Gaussian fit was saved for this scan, run it again with FIT = True")
+        raise ValueError(
+            "No Gaussian fit was saved for this scan, run it again with FIT = True"
+        )
     source = "fit" if (has_fit and centre in ("fit", "auto")) else "com"
 
     ok = result["mask"].astype(bool) & (result["intensity"] > min_intensity)
@@ -1631,13 +1825,19 @@ def pixel_gaussians(result, centre="auto", min_intensity=0.0):
     # leave out the pixels with a peak that is not within the scan, that is narrower (fwhm)
     # than a motor step or that is wider than the scan: these are not resolved by the scan
     variance = np.einsum("...ii->...i", covariances)
-    ok &= np.isfinite(centres).all(axis=-1) & np.isfinite(covariances).all(axis=(-1, -2))
+    ok &= np.isfinite(centres).all(axis=-1) & np.isfinite(covariances).all(
+        axis=(-1, -2)
+    )
     for axis, positions in enumerate(motor_positions(result["motors"])):
         span = positions.max() - positions.min()
         step = np.median(np.abs(np.diff(positions))) if len(positions) > 1 else 0.0
-        ok &= (centres[..., axis] > positions.min()) & (centres[..., axis] < positions.max())
+        ok &= (centres[..., axis] > positions.min()) & (
+            centres[..., axis] < positions.max()
+        )
         with np.errstate(invalid="ignore"):
-            ok &= (variance[..., axis] > (step / FWHM) ** 2) & (variance[..., axis] < span**2)
+            ok &= (variance[..., axis] > (step / FWHM) ** 2) & (
+                variance[..., axis] < span**2
+            )
     return centres, covariances, ok, source
 
 
@@ -1755,9 +1955,11 @@ def mean_profiles(result, centres, ok, half_ranges, weighting="equal", oversampl
     joint_norm = np.zeros(sizes) if ndim == 2 else None
 
     def index(axis, centre):
-        # the bin of each motor position for each pixel, -1 when outside of the profile
+        """The profile bin of each motor position for each pixel, -1 outside of the profile."""
         offset = positions[axis][None, :] - centre[:, None]
-        i = np.floor((offset - bins[axis][0][0]) / (bins[axis][0][1] - bins[axis][0][0]))
+        i = np.floor(
+            (offset - bins[axis][0][0]) / (bins[axis][0][1] - bins[axis][0][0])
+        )
         i = i.astype(np.int64)
         i[(i < 0) | (i >= sizes[axis])] = -1
         return i
@@ -1787,7 +1989,7 @@ def mean_profiles(result, centres, ok, half_ranges, weighting="equal", oversampl
             joint_norm += np.bincount(flat, w[inside], n).reshape(sizes)
 
     def mean(total, norm):
-        # bins that only a few pixels reach are noisy and are left out
+        """Mean of each bin. Bins that only a few pixels reach are noisy and are left as nan."""
         out = np.full(total.shape, np.nan)
         enough = norm > 0.05 * norm.max() if norm.max() > 0 else norm > 0
         out[enough] = total[enough] / norm[enough]
@@ -1825,7 +2027,9 @@ def fitted_profile(offsets, sigmas, weights, max_pixels=50000, seed=0):
         :obj:`numpy.ndarray`: The profile, with a maximum of one.
     """
     if len(sigmas) > max_pixels:
-        keep = np.random.default_rng(seed).choice(len(sigmas), max_pixels, replace=False)
+        keep = np.random.default_rng(seed).choice(
+            len(sigmas), max_pixels, replace=False
+        )
         sigmas, weights = sigmas[keep], weights[keep]
     profile = np.zeros(len(offsets))
     for start in range(0, len(sigmas), 2000):
@@ -1864,6 +2068,7 @@ def fit_profile(x, y):
     from scipy.optimize import curve_fit
 
     def model(x, amplitude, mean, sigma, offset):
+        """A Gaussian on a constant offset."""
         return amplitude * np.exp(-0.5 * ((x - mean) / sigma) ** 2) + offset
 
     valid = np.isfinite(y)
@@ -1891,8 +2096,12 @@ def fit_joint_profile(offsets, joint):
     valid = np.isfinite(joint)
 
     def model(xy, amplitude, x0, y0, sx, sy, rho, offset):
+        """A 2D Gaussian with correlation on a constant offset."""
         u, v = (xy[0] - x0) / sx, (xy[1] - y0) / sy
-        return amplitude * np.exp(-0.5 * (u**2 + v**2 - 2 * rho * u * v) / (1 - rho**2)) + offset
+        return (
+            amplitude * np.exp(-0.5 * (u**2 + v**2 - 2 * rho * u * v) / (1 - rho**2))
+            + offset
+        )
 
     # start from the moments of the profile
     w = np.where(valid, joint, 0.0)
@@ -1908,7 +2117,9 @@ def fit_joint_profile(offsets, joint):
         [np.inf, np.inf, np.inf, np.inf, np.inf, 0.999, np.inf],
     )
     try:
-        p, _ = curve_fit(model, (x[valid], y[valid]), joint[valid], p0=start, bounds=bounds)
+        p, _ = curve_fit(
+            model, (x[valid], y[valid]), joint[valid], p0=start, bounds=bounds
+        )
     except (RuntimeError, ValueError):
         return np.full((2, 2), np.nan)
     return np.array([[p[3] ** 2, p[5] * p[3] * p[4]], [p[5] * p[3] * p[4], p[4] ** 2]])
@@ -1941,7 +2152,9 @@ def covariance_widths(covariance):
     )
 
 
-def reciprocal_covariance(covariance, rocking_axis, strain_axis, two_theta, per_two_theta, scale):
+def reciprocal_covariance(
+    covariance, rocking_axis, strain_axis, two_theta, per_two_theta, scale
+):
     """The covariance of a rocking against 2theta scan in reciprocal space, relative to |q|.
 
     A shift in 2theta changes the length of q by |q| * delta 2theta / (2 tan(theta)) and
@@ -1963,11 +2176,15 @@ def reciprocal_covariance(covariance, rocking_axis, strain_axis, two_theta, per_
     transform = np.zeros((2, 2))
     transform[0, rocking_axis] = np.radians(1.0)
     transform[0, strain_axis] = -per_two_theta * np.radians(scale)
-    transform[1, strain_axis] = -np.radians(scale) / (2 * np.tan(np.radians(two_theta / 2)))
+    transform[1, strain_axis] = -np.radians(scale) / (
+        2 * np.tan(np.radians(two_theta / 2))
+    )
     return transform @ np.asarray(covariance) @ transform.T
 
 
-def resolution_figure(result, profiles, quality, ok, curves, ellipses, path, suptitle=None):
+def resolution_figure(
+    result, profiles, quality, ok, curves, ellipses, path, suptitle=None
+):
     """Write the mean profiles to a png file.
 
     Args:
@@ -1992,8 +2209,14 @@ def resolution_figure(result, profiles, quality, ok, curves, ellipses, path, sup
     # the fit quality over the detector, the pixels that were not used are greyed out
     ax = axes.pop()
     im = ax.imshow(quality, cmap="viridis", vmin=0, vmax=1, interpolation="nearest")
-    ax.imshow(np.where(ok, np.nan, 1.0), cmap="gray", vmin=0, vmax=1.5, alpha=0.75,
-              interpolation="nearest")
+    ax.imshow(
+        np.where(ok, np.nan, 1.0),
+        cmap="gray",
+        vmin=0,
+        vmax=1.5,
+        alpha=0.75,
+        interpolation="nearest",
+    )
     ax.set_title(f"fit quality, {ok.sum()} pixels used (others in grey)")
     ax.set_xlabel("detector column")
     ax.set_ylabel("detector row")
@@ -2002,7 +2225,9 @@ def resolution_figure(result, profiles, quality, ok, curves, ellipses, path, sup
     if joint is not None:
         ax = axes.pop(0)
         x, y = profiles["offsets"]
-        im = ax.pcolormesh(x, y, (joint / np.nanmax(joint)).T, cmap="magma", shading="nearest")
+        im = ax.pcolormesh(
+            x, y, (joint / np.nanmax(joint)).T, cmap="magma", shading="nearest"
+        )
         angle = np.linspace(0, 2 * np.pi, 200)
         circle = np.sqrt(2 * np.log(2)) * np.array([np.cos(angle), np.sin(angle)])
         styles = [("w", "-"), ("c", "--")]
@@ -2024,12 +2249,27 @@ def resolution_figure(result, profiles, quality, ok, curves, ellipses, path, sup
         x = profiles["offsets"][axis]
         projection = profiles["projection"][axis]
         name = "measured" if ndim == 1 else "measured, summed over the other motor(s)"
-        ax.plot(x, projection / np.nanmax(projection), "o", color="tab:blue", ms=3, label=name)
+        ax.plot(
+            x,
+            projection / np.nanmax(projection),
+            "o",
+            color="tab:blue",
+            ms=3,
+            label=name,
+        )
         if "cut" in profiles:
             cut = profiles["cut"][axis]
-            ax.plot(x, cut / np.nanmax(cut), "s", color="tab:orange", ms=3,
-                    label="measured, cut through the centre")
-        for (label, curve), colour in zip(curves[axis].items(), ["k", "tab:red", "tab:green"]):
+            ax.plot(
+                x,
+                cut / np.nanmax(cut),
+                "s",
+                color="tab:orange",
+                ms=3,
+                label="measured, cut through the centre",
+            )
+        for (label, curve), colour in zip(
+            curves[axis].items(), ["k", "tab:red", "tab:green"]
+        ):
             if np.isfinite(curve).any():
                 ax.plot(x, curve, color=colour, lw=1.2, label=label)
         ax.set_xlabel(f"{labels[axis]} from the centre of the peak")

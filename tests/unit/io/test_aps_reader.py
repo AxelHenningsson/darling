@@ -141,7 +141,8 @@ class TestAPSReaders(unittest.TestCase):
         reader = darling.io.reader.APSRockingScan(self.directory)
         names = [os.path.basename(f) for f in reader.config.get_dark_files("12")]
         self.assertEqual(
-            sorted(names), ["sample_dark_after_000013.h5", "sample_dark_before_000011.h5"]
+            sorted(names),
+            ["sample_dark_after_000013.h5", "sample_dark_before_000011.h5"],
         )
         mean, std = reader.dark("12", return_std=True)
         np.testing.assert_allclose(mean, 3.0)
@@ -339,9 +340,7 @@ class TestAPSReaders(unittest.TestCase):
         self.assertEqual(data.dtype, np.uint16)
 
         # the wrong number of frames per position is not accepted
-        reader = darling.io.reader.APSRockingScan(
-            self.directory, frames_per_position=5
-        )
+        reader = darling.io.reader.APSRockingScan(self.directory, frames_per_position=5)
         with self.assertRaises(ValueError):
             reader("60-62")
 
@@ -449,7 +448,9 @@ class TestAPSReaders(unittest.TestCase):
             data, motors = reader(str(number))
             self.assertEqual(reader.scan_params["frames_per_position"], repeats)
             self.assertEqual(data.shape, (self.rows, self.cols, *shape))
-            self.assertEqual(reader.scan_params["integrated_motors"], [False] * len(shape))
+            self.assertEqual(
+                reader.scan_params["integrated_motors"], [False] * len(shape)
+            )
             for k, axis in enumerate(axes):
                 np.testing.assert_allclose(
                     np.unique(np.round(motors[k], 3)), np.round(axis, 3), atol=2e-3
@@ -483,7 +484,9 @@ class TestAPSReaders(unittest.TestCase):
             path = os.path.join(folder, f"{name}_{number:06d}.h5")
             _write_scan(path, images[k], {"samRx": self.theta + 0.03}, theta=self.theta)
             with h5py.File(path, "a") as f:
-                f["instrument/DMS/Zonda/rx"] = tth[k] + 2e-6 * self.rng.standard_normal(m)
+                f["instrument/DMS/Zonda/rx"] = tth[k] + 2e-6 * self.rng.standard_normal(
+                    m
+                )
                 # the detector is moved along with the objective at each step of 2theta,
                 # but not in proportion to it.
                 f["instrument/DMS/D4_1/y"] = np.array([detector_y[k]])
@@ -580,7 +583,9 @@ class TestAPSReaders(unittest.TestCase):
             )
             with h5py.File(path, "a") as f:
                 f["instrument/DMS/Zonda/rx"] = np.full(m, tth[j])
-                f["instrument/DMS/Zonda/y"] = np.full(m, 100 * np.tan(np.radians(tth[j])))
+                f["instrument/DMS/Zonda/y"] = np.full(
+                    m, 100 * np.tan(np.radians(tth[j]))
+                )
                 f["instrument/DMS/SomeNewMotor"] = np.full(m, -2 * tth[j])
                 f["instrument/SMS/E/HL/tilt1"] = self.rng.choice([-7.0, 0.0], size=m)
 

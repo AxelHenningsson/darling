@@ -89,8 +89,9 @@ the number if that fails. The dark background is scaled to the number of summed 
 
 For the strain scans the scattering angle is `obrx`, the 2theta of the objective
 (`STRAIN_MOTOR = "obrx"`). With `STRAIN_MOTOR = "auto"` the scanned motor that is not on the
-sample stage is used instead. Set `STRAIN_MOTOR_SCALE` if one unit of the motor is not one
-degree of 2theta.
+sample stage is used instead. `STRAIN_MOTOR_SCALE` is the degrees of 2theta per unit of the
+motor. It is `-1` for `obrx`, which is negative for a positive scattering angle
+(2theta = -obrx): a larger `obrx` is a smaller 2theta and a larger lattice spacing.
 
 `DetX`, `DetY` and `DetZ` are the positions of the 3DXRD detector, not of the detector that
 the scan was collected with.
@@ -161,8 +162,9 @@ rocking angle (`ROCKING_MOTOR = "samRx"`) therefore holds the lattice rotation p
 shift in 2theta. That half is subtracted to give the `lattice_rotation` map, which is also what
 the rgb mosaicity map of `strain_mosa.py` is built from.
 
-`ROCKING_PER_TWO_THETA = 0.5` is the factor from Braggs law. Use `-0.5` if `samRx` and `obrx`
-turn in opposite directions, and `0` to switch the correction off. As a check the log prints
+`ROCKING_PER_TWO_THETA` is the factor from Braggs law, `0.5`, or `-0.5` when the rocking motor
+turns against the scattering angle as `samRx` does at 20-ID (the default). `0` switches the
+correction off. As a check the log prints
 the slope that is measured between the two maps, it is 0.5 (or -0.5) when the variations over
 the sample are all strain and 0 when they are all lattice rotation.
 

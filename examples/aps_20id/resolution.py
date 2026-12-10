@@ -105,7 +105,9 @@ for maps_file in files:
     ndim = len(labels)
 
     # the centre and the covariance of the peak in each pixel
-    centres, covariances, ok, source = pipeline.pixel_gaussians(result, CENTRE, MIN_INTENSITY)
+    centres, covariances, ok, source = pipeline.pixel_gaussians(
+        result, CENTRE, MIN_INTENSITY
+    )
     quality = pipeline.fit_quality(result, centres, covariances, ok)
     with_peak = ok.sum()
     ok &= np.nan_to_num(quality) >= MIN_FIT_QUALITY
@@ -117,16 +119,22 @@ for maps_file in files:
         ok &= pipeline.typical_widths(covariances, ok, WIDTH_OUTLIERS)
         pipeline.log(f"{ok.sum()} of these have a width close to the median width")
     if ok.sum() < 10:
-        pipeline.log("too few pixels to use, skipping this scan. Lower MIN_FIT_QUALITY?")
+        pipeline.log(
+            "too few pixels to use, skipping this scan. Lower MIN_FIT_QUALITY?"
+        )
         continue
-    pipeline.log(f"using {ok.sum()} pixels, centres and widths of the pixels from: {source}")
+    pipeline.log(
+        f"using {ok.sum()} pixels, centres and widths of the pixels from: {source}"
+    )
     weights = result["intensity"][ok] if WEIGHTING == "intensity" else np.ones(ok.sum())
     sigmas = np.sqrt(np.einsum("...ii->...i", covariances[ok]))
     pixel_fwhm = pipeline.FWHM * np.percentile(sigmas, [16, 50, 84], axis=0)
 
     # the measured mean profile
     half_ranges = PROFILE_RANGE * pixel_fwhm[1]
-    profiles = pipeline.mean_profiles(result, centres, ok, half_ranges, WEIGHTING, OVERSAMPLING)
+    profiles = pipeline.mean_profiles(
+        result, centres, ok, half_ranges, WEIGHTING, OVERSAMPLING
+    )
 
     lines = [f"{name}: widths (fwhm) in units of the motors, from {ok.sum()} pixels"]
     widths = {}
@@ -146,7 +154,9 @@ for maps_file in files:
             "motor_step": profiles["steps"][axis],
         }
         curves.append({f"mean of the pixel fits ({source})": fitted})
-        curves[-1]["Gaussian fit of the measured profile"] = gaussian / np.nanmax(projection)
+        curves[-1]["Gaussian fit of the measured profile"] = gaussian / np.nanmax(
+            projection
+        )
         lines += [
             f"  {label} (step {w['motor_step']:.3g})",
             f"    median over the pixels            {w['pixels_median']:.4g}"
@@ -157,7 +167,9 @@ for maps_file in files:
         ]
         if "cut" in profiles:
             w["measured_cut"] = pipeline.half_maximum_width(x, profiles["cut"][axis])
-            lines.append(f"    measured cut through the centre   {w['measured_cut']:.4g}")
+            lines.append(
+                f"    measured cut through the centre   {w['measured_cut']:.4g}"
+            )
         widths[label] = w
 
     ellipses = {}
@@ -190,7 +202,9 @@ for maps_file in files:
             two_theta = TWO_THETA or result["two_theta"]
             if two_theta is None or "STRAIN_MOTOR" not in settings:
                 continue
-            strain_axis = [i for i, l in enumerate(labels) if l != settings["ROCKING_MOTOR"]][0]
+            strain_axis = [
+                i for i, l in enumerate(labels) if l != settings["ROCKING_MOTOR"]
+            ][0]
             reciprocal = pipeline.reciprocal_covariance(
                 covariance,
                 1 - strain_axis,
@@ -221,7 +235,9 @@ for maps_file in files:
         for axis, label in enumerate(labels):
             f[f"{label}/offset"] = profiles["offsets"][axis]
             f[f"{label}/measured"] = profiles["projection"][axis]
-            for curve_name, curve in zip(["mean_of_fits", "gaussian_fit"], curves[axis].values()):
+            for curve_name, curve in zip(
+                ["mean_of_fits", "gaussian_fit"], curves[axis].values()
+            ):
                 f[f"{label}/{curve_name}"] = curve
             if "cut" in profiles:
                 f[f"{label}/measured_cut"] = profiles["cut"][axis]
@@ -231,7 +247,9 @@ for maps_file in files:
         f["fit_quality"] = quality
         f.attrs["motor_names"] = json.dumps(labels)
         f.attrs["widths"] = json.dumps(widths)
-        f.attrs["settings"] = json.dumps({k: v for k, v in globals().items() if k.isupper()})
+        f.attrs["settings"] = json.dumps(
+            {k: v for k, v in globals().items() if k.isupper()}
+        )
     pipeline.log(f"saved {base}.txt and {base}.h5")
     pipeline.resolution_figure(
         result,

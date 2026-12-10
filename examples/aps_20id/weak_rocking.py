@@ -107,7 +107,9 @@ for scan_id in SCAN_IDS:
 
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 1, FRAMES_PER_POSITION)
     x, xlabel = dset.motors[0].ravel(), pipeline.motor_label(dset, 0)
-    stack = pipeline.smoothed_frames(dset, BACKGROUND, ROI, BINNING, SMOOTH, MEDIAN, STRIPES)
+    stack = pipeline.smoothed_frames(
+        dset, BACKGROUND, ROI, BINNING, SMOOTH, MEDIAN, STRIPES
+    )
     residual, sigma, background = pipeline.weak_signal(stack, FRAMES)
 
     # the smallest group of readouts that is kept, in pixels of the binned frames. A patch
@@ -123,7 +125,9 @@ for scan_id in SCAN_IDS:
     )
     pipeline.log(f"{100 * mask.mean():.1f} % of the detector holds signal")
     if not mask.any():
-        pipeline.log("NO SIGNAL: nothing is above the noise. Try a larger SMOOTH or FRAMES = 3")
+        pipeline.log(
+            "NO SIGNAL: nothing is above the noise. Try a larger SMOOTH or FRAMES = 3"
+        )
         continue
 
     # the rocking curve of the grain: the frames summed over the pixels with signal
@@ -131,8 +135,12 @@ for scan_id in SCAN_IDS:
     fwhm, fit = pipeline.fit_profile(x, curve)
     peak = x[np.argmax(curve)]
     widths = maps["fwhm"][mask]
-    pipeline.log(f"rocking curve of the pixels with signal: peak at {xlabel} = {peak:.6g}")
-    pipeline.log(f"  highest point {curve.max():.4g} counts, noise {noise[0]:.4g} counts")
+    pipeline.log(
+        f"rocking curve of the pixels with signal: peak at {xlabel} = {peak:.6g}"
+    )
+    pipeline.log(
+        f"  highest point {curve.max():.4g} counts, noise {noise[0]:.4g} counts"
+    )
     step = np.ptp(x) / (len(x) - 1)
     pipeline.log(f"  FWHM of the Gaussian fit {fwhm:.4g} (motor step {step:.4g})")
     pipeline.log(
@@ -156,17 +164,32 @@ for scan_id in SCAN_IDS:
         f.attrs["curve_fwhm"] = fwhm
         f.attrs["binning"] = BINNING
         f.attrs["motor_names"] = json.dumps(dset.scan_params["motor_names"])
-        f.attrs["settings"] = json.dumps({k: v for k, v in globals().items() if k.isupper()})
+        f.attrs["settings"] = json.dumps(
+            {k: v for k, v in globals().items() if k.isupper()}
+        )
     pipeline.log(f"saved {base}_maps.h5")
 
     def full(image):
         # a map at the size of the detector, for the axes of the figure
+        """Repeat a binned map to the size of the detector, for the axes of the figure."""
         return np.repeat(np.repeat(image, BINNING, axis=0), BINNING, axis=1)
 
     panels = [
-        dict(image=full(maps["intensity"]), title="summed intensity", cmap="magma", label="counts"),
-        dict(image=full(maps["com"]), title=f"centre of mass {xlabel}", label="degrees"),
-        dict(image=full(maps["fwhm"]), title=f"FWHM {xlabel}", cmap="plasma", label="degrees"),
+        dict(
+            image=full(maps["intensity"]),
+            title="summed intensity",
+            cmap="magma",
+            label="counts",
+        ),
+        dict(
+            image=full(maps["com"]), title=f"centre of mass {xlabel}", label="degrees"
+        ),
+        dict(
+            image=full(maps["fwhm"]),
+            title=f"FWHM {xlabel}",
+            cmap="plasma",
+            label="degrees",
+        ),
         dict(
             image=full(maps["significance"]),
             title="highest readout",
@@ -174,9 +197,18 @@ for scan_id in SCAN_IDS:
             label="sigma",
         ),
     ]
-    pipeline.figure(panels, base + ".png", suptitle=f"{name}: {dset.scan_params['scan_command']}")
+    pipeline.figure(
+        panels, base + ".png", suptitle=f"{name}: {dset.scan_params['scan_command']}"
+    )
     pipeline.curve_figure(
-        x, xlabel, curve, noise, fit, fwhm, base + "_curve.png", suptitle=f"{name}: rocking curve"
+        x,
+        xlabel,
+        curve,
+        noise,
+        fit,
+        fwhm,
+        base + "_curve.png",
+        suptitle=f"{name}: rocking curve",
     )
     row0, column0 = (ROI[0], ROI[2]) if ROI else (0, 0)
     rows, columns = residual.shape[1] * BINNING, residual.shape[2] * BINNING

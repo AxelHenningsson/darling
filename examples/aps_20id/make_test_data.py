@@ -47,7 +47,9 @@ def write_file(path, data, dark, stepped=None, theta=None):
         if theta is not None:
             f["exchange/theta"] = theta
             # the readback of a fly scanned motor lags and is uneven
-            readback = theta + 0.3 * np.abs(np.diff(theta)).mean() * np.tile([1, -1], n)[:n]
+            readback = (
+                theta + 0.3 * np.abs(np.diff(theta)).mean() * np.tile([1, -1], n)[:n]
+            )
             f[f"{SAMPLE_STAGE}/samRx"] = readback
         for name in ["samX", "samY", "samZ", "samRx", "samRy", "samRz"]:
             path_in_file = f"{SAMPLE_STAGE}/{name}"
@@ -61,7 +63,9 @@ def write_file(path, data, dark, stepped=None, theta=None):
         f["NDArray/NDArrayTimeStamp"] = 0.5 * np.arange(n, dtype=float)
 
 
-def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng, tth=None):
+def write_scan(
+    directory, sample, data, fly, stepped_paths, stepped_values, rng, tth=None
+):
     """Write a scan as one fly scan file per step of the stepped motors.
 
     Args:
@@ -88,17 +92,35 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng,
     shape = (NUMBER_OF_DARK_FRAMES, *data.shape[:2])
 
     def dark_frames():
-        return np.clip(np.round(rng.normal(mean, sigma, size=shape)), 0, None).astype(data.dtype)
+        """Synthetic dark frames with the noise of the detector."""
+        return np.clip(np.round(rng.normal(mean, sigma, size=shape)), 0, None).astype(
+            data.dtype
+        )
 
     number = 100
     first = number
     for index in np.ndindex(*data.shape[3:]):
-        stepped = {path: values[i] for path, values, i in zip(stepped_paths, stepped_values, index)}
-        frames = np.moveaxis(data[(slice(None), slice(None), slice(None), *index)], -1, 0)
+        stepped = {
+            path: values[i]
+            for path, values, i in zip(stepped_paths, stepped_values, index)
+        }
+        frames = np.moveaxis(
+            data[(slice(None), slice(None), slice(None), *index)], -1, 0
+        )
         name = sample if tth is None else f"{sample}_tth{index[tth]:02d}"
-        write_file(os.path.join(folder, f"{name}_dark_before_{number - 1:06d}.h5"), dark_frames(), True)
-        write_file(os.path.join(folder, f"{name}_{number:06d}.h5"), frames, False, stepped, fly)
-        write_file(os.path.join(folder, f"{name}_dark_after_{number + 1:06d}.h5"), dark_frames(), True)
+        write_file(
+            os.path.join(folder, f"{name}_dark_before_{number - 1:06d}.h5"),
+            dark_frames(),
+            True,
+        )
+        write_file(
+            os.path.join(folder, f"{name}_{number:06d}.h5"), frames, False, stepped, fly
+        )
+        write_file(
+            os.path.join(folder, f"{name}_dark_after_{number + 1:06d}.h5"),
+            dark_frames(),
+            True,
+        )
         last = number
         number += 3
     scan_id = str(first) if first == last else f"{first}-{last}"
@@ -109,18 +131,40 @@ def write_scan(directory, sample, data, fly, stepped_paths, stepped_values, rng,
 
 
 def main(directory):
+    """Write a small set of synthetic APS scans for testing the scripts.
+
+    Args:
+        directory (:obj:`str`): Folder to write the scan files to.
+    """
     rng = np.random.default_rng(0)
 
     _, data, motors = darling.io.assets.rocking_scan()
     write_scan(directory, "rocking", data, motors[0], [], [], rng)
 
     _, data, motors = darling.io.assets.mosaicity_scan()
-    write_scan(directory, "mosa", data, motors[0, :, 0], [f"{SAMPLE_STAGE}/samRz"], [motors[1, 0, :]], rng)
+    write_scan(
+        directory,
+        "mosa",
+        data,
+        motors[0, :, 0],
+        [f"{SAMPLE_STAGE}/samRz"],
+        [motors[1, 0, :]],
+        rng,
+    )
 
     # ccmth (the strain axis) and mu at ID03, written as obrx and samRx
     _, data, motors = darling.io.assets.energy_mu_scan()
     data, motors = np.swapaxes(data, 2, 3), np.swapaxes(motors[::-1], 1, 2)
-    write_scan(directory, "strain", data, motors[0, :, 0], [f"{OBJECTIVE}/rx"], [motors[1, 0, :]], rng, tth=0)
+    write_scan(
+        directory,
+        "strain",
+        data,
+        motors[0, :, 0],
+        [f"{OBJECTIVE}/rx"],
+        [motors[1, 0, :]],
+        rng,
+        tth=0,
+    )
 
     # mu, chi and ccmth at ID03, written as samRx, samRz and obrx
     _, data, motors = darling.io.assets.energy_mosa_scan()

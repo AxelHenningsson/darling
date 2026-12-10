@@ -133,7 +133,9 @@ for scan_id in SCAN_IDS:
     pipeline.log(f"=== {name} ===")
 
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, None, FRAMES_PER_POSITION)
-    stack = pipeline.smoothed_frames(dset, BACKGROUND, ROI, BINNING, SMOOTH, MEDIAN, STRIPES)
+    stack = pipeline.smoothed_frames(
+        dset, BACKGROUND, ROI, BINNING, SMOOTH, MEDIAN, STRIPES
+    )
     signal = pipeline.frame_signal(
         stack, FRAMES, SCALE_STATIC, COMPONENTS, DETECTION, FALSE_ALARM, LEVEL
     )
@@ -154,7 +156,10 @@ for scan_id in SCAN_IDS:
     for metric in metrics:
         if metric["unit"] == "pixels" and "area" not in metric["name"]:
             metric["values"] = metric["values"] * BINNING
-    metrics[1]["values"], metrics[2]["values"] = signal["track_row"], signal["track_column"]
+    metrics[1]["values"], metrics[2]["values"] = (
+        signal["track_row"],
+        signal["track_column"],
+    )
     rows, columns = stack.shape[1] * BINNING, stack.shape[2] * BINNING
     extent = (column0 - 0.5, column0 + columns - 0.5, row0 + rows - 0.5, row0 - 0.5)
 
@@ -166,7 +171,11 @@ for scan_id in SCAN_IDS:
         f"column {signal['usual_column']:.0f} (median distance from there "
         f"{np.median(metrics[0]['values']):.0f} pixels)",
         f"  it is far from there in {away.sum()} frames"
-        + (f": {xlabel} = " + ", ".join(f"{v:.6g}" for v in x[away]) if away.any() else ""),
+        + (
+            f": {xlabel} = " + ", ".join(f"{v:.6g}" for v in x[away])
+            if away.any()
+            else ""
+        ),
         f"  metrics: frames more than {DETECTION:g} times the scatter from the median",
     ]
     for metric in metrics:
@@ -217,9 +226,13 @@ for scan_id in SCAN_IDS:
     with open(base + ".txt", "w") as f:
         f.write("\n".join(lines) + "\n\n")
         f.write(f"# column 1: {xlabel}\n")
-        f.write("# columns 2 to 5: row and column of the maximum of the smoothed frame, row\n")
+        f.write(
+            "# columns 2 to 5: row and column of the maximum of the smoothed frame, row\n"
+        )
         f.write("#   and column of the most significant pixel\n")
-        f.write("# then the deviation of each frame from the median frame, for the metrics:\n")
+        f.write(
+            "# then the deviation of each frame from the median frame, for the metrics:\n"
+        )
         for number, metric in enumerate(metrics):
             f.write(f"#   column {number + 6}: {metric['name']}\n")
         places = ("track_row", "track_column", "row", "column")
@@ -237,7 +250,9 @@ for scan_id in SCAN_IDS:
                 group[key] = metric[key]
         f["motors"] = dset.motors
         f.attrs["motor_names"] = json.dumps(dset.scan_params["motor_names"])
-        f.attrs["settings"] = json.dumps({k: v for k, v in globals().items() if k.isupper()})
+        f.attrs["settings"] = json.dumps(
+            {k: v for k, v in globals().items() if k.isupper()}
+        )
     pipeline.log(f"saved {base}.txt and {base}.h5")
     pipeline.signal_figure(
         x,

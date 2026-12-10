@@ -434,7 +434,9 @@ class APS20ID(object):
 
     def __init__(self, abs_path_to_data):
         paths = (
-            [abs_path_to_data] if isinstance(abs_path_to_data, str) else abs_path_to_data
+            [abs_path_to_data]
+            if isinstance(abs_path_to_data, str)
+            else abs_path_to_data
         )
         self.directories = []
         for path in paths:
@@ -534,12 +536,19 @@ class APS20ID(object):
         files = []
         for directory in self.directories:
             for filename in os.listdir(directory):
+                if filename.startswith("."):
+                    # hidden files, e.g the ._<name> files that macOS writes on external drives
+                    continue
                 match = self._file_pattern.match(filename)
                 if match is not None:
                     stem = match.group("stem")
                     is_dark = "_dark_" in stem or stem.endswith("_dark")
                     files.append(
-                        (int(match.group("number")), is_dark, os.path.join(directory, filename))
+                        (
+                            int(match.group("number")),
+                            is_dark,
+                            os.path.join(directory, filename),
+                        )
                     )
         return sorted(files)
 
@@ -825,6 +834,7 @@ class APS20ID(object):
 
         def agreement(candidate):
             # how well the readback of any of the motors follows these positions
+            """Largest correlation of the candidate with any motor readback of the scan."""
             best = 0.0
             for values in readbacks.values():
                 values = np.asarray(values, dtype=np.float64).ravel()
@@ -854,6 +864,7 @@ class APS20ID(object):
         mapped = set(self.motor_map.values())
 
         def visit(name, obj):
+            """Collect the datasets of a motor group that are neither mapped nor ignored."""
             path = f"{group}/{name}"
             if (
                 isinstance(obj, h5py.Dataset)
@@ -885,9 +896,13 @@ class APS20ID(object):
         """
 
         def position(name):
-            return theta if (name == fly_motor and theta is not None) else readbacks[name]
+            """Positions of a motor over the scan."""
+            return (
+                theta if (name == fly_motor and theta is not None) else readbacks[name]
+            )
 
         def correlated(a, b):
+            """True when two motors moved together over the scan."""
             if np.ptp(a) == 0 or np.ptp(b) == 0:
                 return False
             return abs(np.corrcoef(a, b)[0, 1]) > self.coupling_tolerance
@@ -935,9 +950,13 @@ class APS20ID(object):
         """
 
         def position(name):
-            return theta if (name == fly_motor and theta is not None) else readbacks[name]
+            """Positions of a motor over the scan."""
+            return (
+                theta if (name == fly_motor and theta is not None) else readbacks[name]
+            )
 
         def fills(names):
+            """True when the named motors span a full scan grid."""
             positions = [position(name) for name in names]
             integrated = [name == fly_motor for name in names]
             try:
@@ -1020,7 +1039,9 @@ class APS20ID(object):
         ]
         try:
             grid = self._get_grid(
-                positions, [name == fly_motor for name in moving], self.frames_per_position
+                positions,
+                [name == fly_motor for name in moving],
+                self.frames_per_position,
             )
         except ValueError:
             return moving, coupled, stepped_by

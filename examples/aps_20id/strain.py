@@ -53,8 +53,9 @@ FRAMES_PER_POSITION = None
 # With "auto" this is the scanned motor that is not a motor of the sample stage.
 STRAIN_MOTOR = "obrx"
 
-# degrees of 2theta per unit of the strain motor
-STRAIN_MOTOR_SCALE = 1.0
+# degrees of 2theta per unit of the strain motor. At 20-ID obrx is negative for a positive
+# scattering angle (2theta = -obrx), so that a larger obrx is a smaller 2theta: -1.
+STRAIN_MOTOR_SCALE = -1.0
 
 # the material and the reflection, these give the Bragg angle theta that converts the shift in
 # 2theta to strain. Unit cell as [a, b, c, alpha, beta, gamma] in Angstrom and degrees.
@@ -86,9 +87,10 @@ STRAIN_REFERENCE = "centre"
 ROCKING_MOTOR = "samRx"
 
 # shift of the rocking motor per degree of shift in 2theta under strain. 0.5 from Braggs law,
-# -0.5 when the rocking motor and the strain motor turn in opposite directions. The log prints
-# the slope that is measured between the two maps as a check. 0 switches the correction off.
-ROCKING_PER_TWO_THETA = 0.5
+# -0.5 when the rocking motor turns against the scattering angle, as samRx does at 20-ID. The
+# log prints the slope that is measured between the two maps as a check. 0 switches the
+# correction off.
+ROCKING_PER_TWO_THETA = -0.5
 
 # When the objective moves to a new 2theta the image of the sample moves along the rows of the
 # detector. A pixel then sees a different part of the sample at each 2theta, which shows as a
@@ -111,17 +113,25 @@ ALIGN_STEPS = (-4650, 0)
 ROI = None
 
 # how to remove the background:
+#   "scan"      level and noise of each pixel from its own values over the scan: far more
+#               frames than the dark files hold, and it includes what the beam adds. Each
+#               pixel must diffract in less than about a third of the frames
 #   "dark"      mean of the dark frames in the dark_before / dark_after files of the scan
 #   "estimate"  estimate the noise from the scan itself (needs sparse diffraction signal)
 #   "auto"      "dark" when dark files exist, else "estimate"
 #   "none"      leave the data as it is (e.g the photon counting lambda detector)
-BACKGROUND = "auto"
+BACKGROUND = "scan"
 
 # remove the offset of each detector row in each frame before the noise is thresholded. The
 # rows of the gh2 camera shift up and down together from frame to frame, which is a large part
 # of the noise of a weak signal. The offset is the median of the row, so the signal must fill
 # less than half of the width of the detector (or of the ROI) for this.
 STRIPES = False
+
+# average this many detector rows (the direction along the beam) before the noise is
+# thresholded. The line beam smears a point of the sample over about ten rows of the gh2
+# camera, so 8 rows costs no resolution and lowers the noise by about a factor 1.7. 0 for none.
+SMOOTH_ROWS = 8
 
 # readouts with a signal to noise ratio below these are set to zero, (primary, secondary).
 # see darling.filters.snr_threshold
@@ -155,7 +165,7 @@ for scan_id in SCAN_IDS:
     # load, clean and analyse
     dset = pipeline.load(DATA_DIR, scan_id, MOTORS, ROI, 2, FRAMES_PER_POSITION)
     background_mean, background_sigma = pipeline.remove_background(
-        dset, BACKGROUND, SNR, ROI, STRIPES
+        dset, BACKGROUND, SNR, ROI, STRIPES, SMOOTH_ROWS
     )
     strain_axis = pipeline.strain_axis(dset, STRAIN_MOTOR)
     step_shifts = None
@@ -168,7 +178,12 @@ for scan_id in SCAN_IDS:
     mask = maps["mask"]
 
     panels = [
-        dict(image=maps["intensity"], title="summed intensity", cmap="magma", label="counts")
+        dict(
+            image=maps["intensity"],
+            title="summed intensity",
+            cmap="magma",
+            label="counts",
+        )
     ]
     for axis in range(2):
         panel = dict(
@@ -178,7 +193,9 @@ for scan_id in SCAN_IDS:
         )
         if axis == strain_axis:
             # red and blue around the centre of the scanned 2theta range
-            panel.update(cmap="RdBu_r", symmetric=True, centre=pipeline.scan_centre(dset, axis))
+            panel.update(
+                cmap="RdBu_r", symmetric=True, centre=pipeline.scan_centre(dset, axis)
+            )
         panels.append(panel)
 
     # the scattering angle of the reflection from the material and the energy
@@ -200,7 +217,9 @@ for scan_id in SCAN_IDS:
     )
     maps["delta_two_theta"] = shift
     maps["relative_strain"] = pipeline.relative_strain(shift, two_theta)
-    maps["relative_strain_uncorrected"] = pipeline.relative_strain(uncorrected_shift, two_theta)
+    maps["relative_strain_uncorrected"] = pipeline.relative_strain(
+        uncorrected_shift, two_theta
+    )
 
     # the lattice rotation: the rocking angle without the part that the strain moves it by
     rocking_axis = pipeline.motor_axis(dset, ROCKING_MOTOR)
@@ -208,7 +227,7 @@ for scan_id in SCAN_IDS:
     slope = pipeline.measured_slope(com_rocking, shift, mask)
     pipeline.log(
         f"measured slope of {ROCKING_MOTOR} against 2theta: {slope:.3f} "
-        f"(0.5 for pure strain, used for the correction: {ROCKING_PER_TWO_THETA})"
+        f"(0.5 or -0.5 for pure strain, used for the correction: {ROCKING_PER_TWO_THETA})"
     )
     maps["lattice_rotation"] = pipeline.strain_free_rocking_angle(
         com_rocking, shift, mask, ROCKING_PER_TWO_THETA
@@ -227,7 +246,12 @@ for scan_id in SCAN_IDS:
             cmap="viridis",
             label="degrees",
         ),
-        dict(image=maps["relative_strain"], title="relative strain", cmap="RdBu_r", symmetric=True),
+        dict(
+            image=maps["relative_strain"],
+            title="relative strain",
+            cmap="RdBu_r",
+            symmetric=True,
+        ),
     ]
 
     maps["scan_intensity"] = pipeline.scan_intensity(dset, mask)
