@@ -225,12 +225,13 @@ class DataSet(object):
             self.data, self.motors = self.reader(scan_id, roi)
         else:
             scan_motor_values = np.zeros((len(scan_id),))
-            with h5py.File(self.h5file) as h5file:
-                for i, sid in enumerate(scan_id):
-                    scan_motor_values[i] = h5file[sid][scan_motor][()]
+            for i, sid in enumerate(scan_id):
+                scan_motor_values[i] = self.reader.fetch_scan_motor(sid, scan_motor)
 
             # addition by fefra
-            scan_id = [scan_id[idx] for idx in np.argsort(scan_motor_values)]
+            order = np.argsort(scan_motor_values)
+            scan_id = [scan_id[idx] for idx in order]
+            scan_motor_values = scan_motor_values[order]
             # end addition
 
             reference_data_block, reference_motors = self.reader(scan_id[0], roi)
@@ -250,7 +251,8 @@ class DataSet(object):
                 )
 
             data = np.zeros(
-                (*reference_data_block.data.shape, number_of_scans), np.uint16
+                (*reference_data_block.shape, number_of_scans),
+                reference_data_block.dtype,
             )
             data[..., 0] = reference_data_block[...]
 
