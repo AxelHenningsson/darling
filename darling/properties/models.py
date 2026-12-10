@@ -164,26 +164,29 @@ def func_and_grad_gaussian_with_linear_background(params, x):
     """Evaluate Gaussian with linear background and its gradient.
 
     The function is defined as
+
         f(x) = A * exp(-(x - mu)**2 / (2 * sigma**2)) + k * x + m
 
     The gradient is taken with respect to the parameters
-        A, sigma, mu, k, m = *params
+
+        A, sigma, mu, k, m = params
+
     in that order.
 
     Args:
         params (:obj:`numpy.ndarray`): Array of parameters of shape (5,), where
-        params[0] is the amplitude of the Gaussian peak (A),
-        params[1] is the standard deviation of the Gaussian peak (sigma),
-        params[2] is the mean position of the Gaussian peak (mu),
-        params[3] is the slope of the linear background (k),
-        params[4] is the intercept of the linear background (m).
+            params[0] is the amplitude of the Gaussian peak (A),
+            params[1] is the standard deviation of the Gaussian peak (sigma),
+            params[2] is the mean position of the Gaussian peak (mu),
+            params[3] is the slope of the linear background (k),
+            params[4] is the intercept of the linear background (m).
         x (:obj:`float`): Position at which to evaluate the function.
 
     Returns:
         tuple:
             func (:obj:`float`): Function value f(x).
             grad (:obj:`numpy.ndarray`): Gradient vector of shape (5,)
-                ordered as [df/dA, df/dsigma, df/dmu, df/dk, df/dm].
+            ordered as [df/dA, df/dsigma, df/dmu, df/dk, df/dm].
     """
     A, sigma, mu, k_bg, m_bg = params
     res = mu - x
@@ -210,16 +213,16 @@ def func_and_grad_gaussian(params, x):
 
     Args:
         params (:obj:`numpy.ndarray`): Array of parameters of shape (3,), where
-        params[0] is the amplitude of the Gaussian peak (A),
-        params[1] is the standard deviation of the Gaussian peak (sigma),
-        params[2] is the mean position of the Gaussian peak (mu).
+            params[0] is the amplitude of the Gaussian peak (A),
+            params[1] is the standard deviation of the Gaussian peak (sigma),
+            params[2] is the mean position of the Gaussian peak (mu).
         x (:obj:`float`): Position at which to evaluate the function.
 
     Returns:
         tuple:
             func (:obj:`float`): Function value f(x).
             grad (:obj:`numpy.ndarray`): Gradient vector of shape (3,)
-                ordered as [df/dA, df/dsigma, df/dmu].
+            ordered as [df/dA, df/dsigma, df/dmu].
     """
     A, sigma, mu = params
     res = mu - x
@@ -260,7 +263,9 @@ def func_and_grad_pseudo_voigt_with_linear_background(params, x):
     define a linear background.
 
     The gradient is taken with respect to the parameters
-        A, sigma, mu, gamma, eta, k_bg, m_bg = *params
+
+        A, sigma, mu, gamma, eta, k_bg, m_bg = params
+
     in that order.
 
     Args:
@@ -278,8 +283,8 @@ def func_and_grad_pseudo_voigt_with_linear_background(params, x):
         tuple:
             func (:obj:`float`): Function value f(x).
             grad (:obj:`numpy.ndarray`): Gradient vector of shape (7,)
-                ordered as [df/dA, df/dsigma, df/dmu,
-                           df/dgamma, df/deta, df/dk_bg, df/dm_bg].
+            ordered as [df/dA, df/dsigma, df/dmu,
+            df/dgamma, df/deta, df/dk_bg, df/dm_bg].
     """
     A, sigma, mu, gamma, eta, k_bg, m_bg = params
 

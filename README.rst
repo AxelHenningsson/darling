@@ -47,6 +47,8 @@ For example, it is possible to segment per-pixel peaks and extract features from
 
 .. code-block:: python
 
+   import matplotlib.pyplot as plt
+
    import darling
 
    # replace with your own data path
@@ -66,7 +68,7 @@ For example, it is possible to segment per-pixel peaks and extract features from
    plt.show()
 
 
-.. image:: https://github.com/AxelHenningsson/darling/blob/dev/docs/source/images/domains_mosa.png?raw=true
+.. image:: https://github.com/AxelHenningsson/darling/blob/main/docs/source/images/domains_mosa.png?raw=true
    :align: center
 
 
@@ -74,6 +76,12 @@ for more examples see the externally hosted documentation at https://axelhenning
 
 Installation
 ------------------------------------------------
+The latest release is on PyPI
+
+.. code-block:: bash
+
+    pip install darling-pypi
+
 From source the key is simply to clone and pip install
 
 .. code-block:: bash
@@ -133,7 +141,7 @@ The following snippet has also been verified to work on the ESRF slurm cluster 1
    pip install ipykernel
    python -m ipykernel install --user --name=darling
 
-This appraoch should work on other clusters as well, as long as some user permission to install exists.
+This approach should work on other clusters as well, as long as some user permission to install exists.
 
 Documentation
 ------------------------------------------------
@@ -148,8 +156,8 @@ Authors
 `Axel Henningsson <https://github.com/AxelHenningsson>`_,
 
 with important early contributions from:
-`Felix Tristan Frankus <https://github.com/adcret>`_ and
-`Adam André William Cretton <https://github.com/fetrifra>`_
+`Felix Tristan Frankus <https://github.com/fetrifra>`_ and
+`Adam André William Cretton <https://github.com/adcret>`_
 
 The core ideas of this library was originally written during a beamtime at ESRF id03D.
 
