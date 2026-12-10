@@ -32,4 +32,8 @@ jobs:
     - name: Test with pytest
       run: |
         pip install pytest
-        pytest
+        pytest 2>&1 | tee pytest.log
+        status=${PIPESTATUS[0]}
+        # show the failed tests in the summary of the run
+        grep -E "^(FAILED|ERROR) " pytest.log | head -20 | while read -r line; do echo "::error::$line"; done
+        exit $status

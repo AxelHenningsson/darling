@@ -104,7 +104,7 @@ class TestMosaicGaussian(unittest.TestCase):
         u, v = x/sx, y/sy
         peak = 130*np.exp(-0.5*(u*u + v*v - 2*rho*u*v)/(1-rho*rho))
         smoothed = filters.gaussian_filter(peak[None,None], sigma=1.5, copy=True)
-        fit = properties.curvefit.fit_2D_gaussian(smoothed, (x,y), tolerance=1e-5)
+        fit = properties.curvefit.fit_2D_gaussian(smoothed, (x,y), tolerance=1e-7)
         observed = properties.curvefit.combined_fwhm(fit)
         intrinsic = properties.curvefit.combined_fwhm(fit, (x,y), smoothing_sigma=1.5)
         expected = np.sqrt(8*np.log(2))*np.hypot(sx,sy)
