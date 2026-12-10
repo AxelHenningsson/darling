@@ -159,10 +159,11 @@ def relative_strain(energy_angle, reference=None):
     """Relative strain from the Bragg angle of the monochromator at which a pixel diffracts.
 
     In an energy scan the sample and the detector stay where they are and the wavelength
-    is changed, so the lattice spacing that diffracts is proportional to the wavelength.
-    The wavelength is proportional to the sine of the Bragg angle of the monochromator, so
+    is changed, so the lattice spacing that diffracts is proportional to the wavelength,
 
-        strain = delta d / d = delta theta_mono / tan(theta_mono)
+        strain = delta d / d = wavelength / reference wavelength - 1
+
+    The wavelength is taken from darling.diffraction.ccmth_to_wavelength().
 
     Args:
         energy_angle (:obj:`numpy.ndarray`): Centre of mass of the energy motor in degrees,
@@ -175,8 +176,8 @@ def relative_strain(energy_angle, reference=None):
     """
     if reference is None:
         reference = np.nanmedian(energy_angle)
-    delta = np.radians(energy_angle - reference)
-    return delta / np.tan(np.radians(reference))
+    wavelength = darling.diffraction.ccmth_to_wavelength(energy_angle)
+    return wavelength / darling.diffraction.ccmth_to_wavelength(reference) - 1.0
 
 
 def energy_series(h5file, energy_motor=ENERGY_MOTOR, minimum=3):

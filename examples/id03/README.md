@@ -50,12 +50,12 @@ and write to the same path under the processed data folder, one set of files per
 ## Strain from energy scans
 
 At ID03 the strain is measured by changing the energy while the sample and the detector stay
-where they are. The lattice spacing that diffracts is then proportional to the wavelength,
-and the wavelength to the sine of the Bragg angle of the monochromator (`ccmth`), so
+where they are. The lattice spacing that diffracts is then proportional to the wavelength, so
 
-    strain = delta ccmth / tan(ccmth)
+    strain = wavelength / reference wavelength - 1
 
-with the median over the sample as zero. Two kinds of scans give a `strain` map:
+with the wavelength from `darling.diffraction.ccmth_to_wavelength` and the median of `ccmth`
+over the sample as the reference. Two kinds of scans give a `strain` map:
 
 - A scan that has `ccmth` as one of its motors, e.g `fscan2d ccmth ... mu ...`.
 - A series of rocking or mosa scans with the energy stepped between the scans. When all the
