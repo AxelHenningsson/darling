@@ -109,6 +109,7 @@ class DataSet(object):
         return self.data.dtype
 
     def info(self):
+        """Print the scan parameters of the loaded data."""
         if self.data is not None:
             for k in self.reader.scan_params:
                 print(f"{k:<20} :  {str(self.reader.scan_params[k]):<30}")
@@ -313,6 +314,14 @@ class DataSet(object):
         return obj
 
     def save(self, filename):
+        """Save the data, the motors and the scan parameters to a .dar5 file.
+
+        The file can be loaded again by passing its path to darling.DataSet().
+
+        Args:
+            filename (:obj:`str`): Absolute path of the file to write. The file
+                extension .dar5 is added when missing. An existing file is not overwritten.
+        """
         if self.data is None:
             raise ValueError("No data to save.")
 

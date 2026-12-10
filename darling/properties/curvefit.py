@@ -57,7 +57,9 @@ def estimate_initial_linear_trend(data, x):
     """Estimate an initial linear background k_bg * x + m_bg.
 
     This function computes the least-squares fit of a straight line
+
         y = k_bg * x + m_bg
+
     to the input data. It uses the standard analytic formulas for
     simple linear regression.
 

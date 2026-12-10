@@ -26,6 +26,11 @@ def _get_asset_abspath(*parts):
 
 
 def path():
+    """Absolute path to the folder that holds the example data of darling.
+
+    Returns:
+        :obj:`str`: The absolute path to the data folder.
+    """
     return _get_asset_abspath()
 
 

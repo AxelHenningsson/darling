@@ -197,12 +197,15 @@ class PeakMap:
         return feature is not None and key in feature
 
     def keys(self):
+        """The names of the features in the feature table."""
         return self.feature_table.keys()
 
     def items(self):
+        """The (name, array) pairs of the feature table."""
         return self.feature_table.items()
 
     def values(self):
+        """The arrays of the features in the feature table."""
         return self.feature_table.values()
 
     def __iter__(self):

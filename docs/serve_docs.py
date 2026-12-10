@@ -8,7 +8,7 @@ import sys
 
 if __name__=='__main__':
 
-    if 'notest' not in sys.argv:
+    if 'notest' not in sys.argv and os.path.isdir(os.path.join("source", "examples")):
         print("Verifying example scripts")
 
         example_path = os.path.join("source", "examples")
@@ -77,12 +77,13 @@ if __name__=='__main__':
         with open(os.path.join("source", "examples", "readme_tutorial.py"), 'w') as f:
             f.writelines(new_data)
 
-    clean_readme_code( os.path.join("source", "examples", "example_readme.py"), 
-                        pattern="##example:")
+    if os.path.isfile(os.path.join("source", "raw_README.rst")):
+        clean_readme_code( os.path.join("source", "examples", "example_readme.py"), 
+                            pattern="##example:")
 
-    render_example_code_in_readme(os.path.join("source", "raw_README.rst"),
-                                os.path.join("source", "examples", "example_readme.py"),
-                                pattern="##example:")
+        render_example_code_in_readme(os.path.join("source", "raw_README.rst"),
+                                    os.path.join("source", "examples", "example_readme.py"),
+                                    pattern="##example:")
 
 
     out = os.system("make html")
